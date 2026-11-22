@@ -16,6 +16,10 @@
         "url": "./Apps/Filer.js"
     },
     {
+        "name": "Boot Log",
+        "url": "./Apps/BootLog.js"
+    },
+    {
         "name": "Lexis",
         "url": "./Apps/Lexis.js"
     },

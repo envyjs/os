@@ -17,6 +17,10 @@
             <select id="settingsResolution" aria-label="Screen resolution"></select>
             <button id="settingsResolutionApply" class="settings-primary">Apply</button>
           </div>
+          <div class="settings-card">
+            <div><strong>Screen brightness</strong><small id="settingsBrightnessInfo">Checking hardware backlight…</small></div>
+            <select id="settingsBrightness" aria-label="Screen brightness"></select>
+          </div>
           <p id="settingsDisplayStatus" class="settings-status" role="status"></p>
         </section>
         <section class="settings-page" id="settings-defaults" style="display:none">
@@ -75,6 +79,23 @@
     if (status) status.textContent = modes.length + ' supported display modes.';
   }
 
+  function setupBrightness() {
+    const select = settingsWindow.querySelector('#settingsBrightness');
+    if (!select || !displayApi || !displayApi.setBrightness) return;
+    const info = settingsWindow.querySelector('#settingsBrightnessInfo');
+    if (info) info.textContent = displayApi.hardwareBacklightAvailable && displayApi.hardwareBacklightAvailable()
+      ? 'Intel panel backlight control detected.'
+      : 'Hardware backlight control was not detected; this only dims the image.';
+    const current = displayApi.brightness();
+    for (let value = 10; value <= 100; value += 10) {
+      addOption(select, String(value), value + '%');
+    }
+    select.value = String(current);
+    select.addEventListener('change', function() {
+      displayApi.setBrightness(Number(select.value));
+    });
+  }
+
   function setupDefault(selectId, mime, choices) {
     const select = settingsWindow.querySelector('#' + selectId);
     if (!select) return;
@@ -90,6 +111,7 @@
   }
 
   setupResolution();
+  setupBrightness();
   setupDefault('defaultText', 'text/*', [['builtin', 'Envy file viewer'], ['./Apps/Lexis.js', 'Lexis']]);
   setupDefault('defaultImage', 'image/*', [['builtin', 'Envy image viewer'], ['./Apps/Media.js', 'Media']]);
   setupDefault('defaultAudio', 'audio/*', [['builtin', 'Envy file viewer'], ['./Apps/Media.js', 'Media']]);

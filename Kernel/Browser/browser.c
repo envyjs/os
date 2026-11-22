@@ -1,8 +1,10 @@
 #include "browser.h"
+#include "../FS/fs.h"
 #include "../Runtime/JS/js.h"
 #include "../Runtime/JS/full.h"
 #include "../Arch/x86/io.h"
 #include "../Drivers/Video/framebuffer.h"
+#include "../Boot/x86/bootlog.h"
 #include "html.h"
 #include "css.h"
 #include "font.h"
@@ -11,12 +13,12 @@
 extern void *envy_js_alloc(void *,void *,int);
 typedef struct {uint32_t target;js_value type,callback;int active,once;} event_listener;
 typedef struct {
-    js_vm vm; cdfs *fs; void (*write)(const char *); void (*fallback_write)(const char *);
+    js_vm vm; fs *fs; void (*write)(const char *); void (*fallback_write)(const char *);
     char sources[SOURCE_MEMORY]; uint32_t source_used;
     const char *load_error;
     const char *document_html;
     char dom_markup[262144];uint32_t dom_used,dom_paint;int dom_dirty;
-    struct {char path[256];cdfs_node node;char *source;uint32_t length;int status;} files[256];
+    struct {char path[256];fs_node node;char *source;uint32_t length;int status;} files[256];
     uint32_t file_count,source_reads,source_cache_hits;
     uint32_t body, head,document,window,event,focused; uint32_t script_failures;
     int64_t clock_ms;uint32_t clock_remainder;uint16_t clock_counter;
@@ -128,12 +130,12 @@ enum { CREATE=1, APPEND, INSERT, LOG, CONSOLE_ERROR, FETCH, GET_BY_ID,
        DATE, SET_INTERVAL, CLEAR_TIMER, SET_TIMEOUT, QUERY_SELECTOR, MEDIA_PLAY, MEDIA_PAUSE, PREVENT_DEFAULT, TEST_NOOP, DATE_NOW, FOCUS, QUERY_ALL,
        THEN_BASE=1000, CATCH_BASE=2000, APPEND_BASE=3000, INSERT_BASE=4000, DATE_BASE=6000, ADD_EVENT_BASE=8000, REMOVE_EVENT_BASE=9000,
        RESPONSE_TEXT_BASE=10000, RESPONSE_JSON_BASE=11000, CLASS_ADD_BASE=12000, CLASS_REMOVE, CLASS_TOGGLE, CLASS_CONTAINS, NODE_REMOVE, STYLE_SET_PROPERTY, SET_ATTRIBUTE, REMOVE_ATTRIBUTE, GET_ATTRIBUTE, APPEND_MANY,
-       FS_LIST=13000, FS_READ_TEXT, DISPLAY_RESOLUTIONS, DISPLAY_SET_RESOLUTION, DISPLAY_CURRENT_RESOLUTION,
+       FS_LIST=13000, FS_READ_TEXT, DISPLAY_RESOLUTIONS, DISPLAY_SET_RESOLUTION, DISPLAY_CURRENT_RESOLUTION, DISPLAY_BRIGHTNESS, DISPLAY_SET_BRIGHTNESS, DISPLAY_HARDWARE_BRIGHTNESS, BOOT_LOG_READ,
        DEFAULT_APP_GET, DEFAULT_APP_SET };
 static uint32_t count(const char *s);
 static uint8_t filesystem_read_buffer[65536];
 typedef struct { js_vm *vm; js_value entries; uint32_t length; const char *directory; } fs_list_state;
-static int filesystem_list_item(void *context,const char *name,const cdfs_node *node) {
+static int filesystem_list_item(void *context,const char *name,const fs_node *node) {
     fs_list_state *state=context; js_vm *vm=state->vm;
     js_value item=js_object(vm); if(vm->error)return 0;
     js_set(vm,item.number,"name",js_string(vm,name,count(name)));
@@ -217,15 +219,15 @@ static char *source_buffer(browser *b,uint32_t size) {
     }
     char *buffer=b->sources+b->source_used;b->source_used+=size+1;return buffer;
 }
-static int cached_lookup(browser *b,const char *path,cdfs_node *node){
+static int cached_lookup(browser *b,const char *path,fs_node *node){
     for(uint32_t i=0;i<b->file_count;i++)if(equal(b->files[i].path,path)){*node=b->files[i].node;return b->files[i].status;}
-    int status=cdfs_lookup(b->fs,path,node);uint32_t size=count(path);
+    int status=fs_lookup(b->fs,path,node);uint32_t size=count(path);
     if((status==CDFS_OK||status==CDFS_NOT_FOUND)&&size<256&&b->file_count<256){uint32_t i=b->file_count++;
-        for(uint32_t j=0;j<=size;j++)b->files[i].path[j]=path[j];b->files[i].status=status;b->files[i].node=status?(cdfs_node){0}:*node;b->files[i].source=0;b->files[i].length=0;}
+        for(uint32_t j=0;j<=size;j++)b->files[i].path[j]=path[j];b->files[i].status=status;b->files[i].node=status?(fs_node){0}:*node;b->files[i].source=0;b->files[i].length=0;}
     return status;
 }
 static int load(browser *b,const char *path,char **source,uint32_t *length) {
-    cdfs_node node;
+    fs_node node;
     b->load_error=0;
     for(uint32_t i=0;i<b->file_count;i++)if(b->files[i].source&&equal(b->files[i].path,path)){
         *source=b->files[i].source;*length=b->files[i].length;b->source_cache_hits++;return 1;}
@@ -234,7 +236,7 @@ static int load(browser *b,const char *path,char **source,uint32_t *length) {
     uint32_t saved=b->source_used,got;char *buffer=source_buffer(b,node.size);
     if(!buffer) return 0;
     b->source_reads++;
-    if(cdfs_read(b->fs,&node,0,buffer,node.size,&got)||got!=node.size) {
+    if(fs_read(b->fs,&node,0,buffer,node.size,&got)||got!=node.size) {
         b->source_used=saved;b->load_error="Cannot read local script";return 0;
     }
     buffer[got]=0; *source=buffer; *length=got;
@@ -551,6 +553,13 @@ static int api(js_vm *vm,int id,const js_value *args,uint32_t argc,js_value *res
     }
     if(id==DISPLAY_CURRENT_RESOLUTION){const framebuffer *fb=framebuffer_get();js_value current=js_object(vm);if(!fb||vm->error)return 0;
         js_set(vm,current.number,"width",(js_value){JS_NUMBER,(int32_t)fb->width,0,0});js_set(vm,current.number,"height",(js_value){JS_NUMBER,(int32_t)fb->height,0,0});*result=current;return !vm->error;}
+    if(id==DISPLAY_BRIGHTNESS){*result=(js_value){JS_NUMBER,(int32_t)framebuffer_brightness(),0,0};return 1;}
+    if(id==DISPLAY_HARDWARE_BRIGHTNESS){*result=(js_value){JS_BOOLEAN,framebuffer_hardware_brightness_available(),0,0};return 1;}
+    if(id==BOOT_LOG_READ){static char log_text[8192];uint32_t length=boot_log_read(log_text,sizeof(log_text));*result=js_string(vm,log_text,length);return !vm->error;}
+    if(id==DISPLAY_SET_BRIGHTNESS){
+        if(argc!=1||args[0].type!=JS_NUMBER||args[0].number<10||args[0].number>100){*result=(js_value){JS_BOOLEAN,0,0,0};return 1;}
+        int applied=framebuffer_set_brightness((uint32_t)args[0].number);if(applied)html_view_repaint();*result=(js_value){JS_BOOLEAN,applied,0,0};return 1;
+    }
     if(id==DISPLAY_SET_RESOLUTION){
         if(argc!=2||args[0].type!=JS_NUMBER||args[1].type!=JS_NUMBER||args[0].number<=0||args[1].number<=0){*result=(js_value){JS_BOOLEAN,0,0,0};return 1;}
         int applied=framebuffer_set_resolution((uint32_t)args[0].number,(uint32_t)args[1].number);const framebuffer *fb=framebuffer_get();
@@ -570,17 +579,17 @@ static int api(js_vm *vm,int id,const js_value *args,uint32_t argc,js_value *res
     }
     if(id==FS_LIST||id==FS_READ_TEXT){
         if(argc!=1||args[0].type!=JS_STRING)return 0;
-        char path[256];cdfs_node node;
-        if(!filesystem_path(args[0].text,path)||cdfs_lookup(b->fs,path,&node)){*result=(js_value){JS_NULL,0,0,0};return 1;}
+        char path[256];fs_node node;
+        if(!filesystem_path(args[0].text,path)||fs_lookup(b->fs,path,&node)){*result=(js_value){JS_NULL,0,0,0};return 1;}
         if(id==FS_LIST){
             if(!(node.flags&2)){*result=(js_value){JS_NULL,0,0,0};return 1;}
             fs_list_state state={vm,js_object(vm),0,path};if(vm->error)return 0;
             js_set(vm,state.entries.number,"length",(js_value){JS_NUMBER,0,0,0});
-            if(cdfs_list(b->fs,&node,filesystem_list_item,&state)){*result=(js_value){JS_NULL,0,0,0};return 1;}
+            if(fs_list(b->fs,&node,filesystem_list_item,&state)){*result=(js_value){JS_NULL,0,0,0};return 1;}
             *result=state.entries;return !vm->error;
         }
         if(node.flags&2||node.size>sizeof(filesystem_read_buffer)){*result=(js_value){JS_NULL,0,0,0};return 1;}
-        uint32_t got=0;if(cdfs_read(b->fs,&node,0,filesystem_read_buffer,node.size,&got)||got!=node.size){*result=(js_value){JS_NULL,0,0,0};return 1;}
+        uint32_t got=0;if(fs_read(b->fs,&node,0,filesystem_read_buffer,node.size,&got)||got!=node.size){*result=(js_value){JS_NULL,0,0,0};return 1;}
         *result=js_string(vm,(const char *)filesystem_read_buffer,got);return !vm->error;
     }
     if(id==APPEND_MANY){for(uint32_t i=0;i<argc;i++){js_value child=args[i];if(child.type!=JS_OBJECT){js_value text=child.type==JS_STRING?child:js_number_string(vm,child.number);child=element(vm,"span");js_set(vm,child.number,"textContent",text);}vm->native_owner=owner;if(!api(vm,APPEND_BASE,&child,1,result))return 0;}return 1;}
@@ -693,7 +702,7 @@ static int api(js_vm *vm,int id,const js_value *args,uint32_t argc,js_value *res
     /* Local CDFS requests complete synchronously; callbacks retain lexical scope. */
     if(id==FETCH) {
         if(!argc||args[0].type!=JS_STRING) return 0;
-        char path[256];cdfs_node node;
+        char path[256];fs_node node;
         if(!local_path(args[0].text,path)) {
             const char *message="Only local CDFS fetch is supported";
             *result=promise(vm,js_string(vm,message,count(message)),1);return !vm->error;
@@ -805,13 +814,13 @@ static int api(js_vm *vm,int id,const js_value *args,uint32_t argc,js_value *res
     if(connected(b,node))html_view_repaint();
     return !vm->error;
 }
-static void initialize(cdfs *fs,void (*write)(const char *)) {
+static void initialize(fs *fs,void (*write)(const char *)) {
     browser *b=&page; b->fs=fs; b->fallback_write=write; b->write=trace; b->source_used=b->script_failures=0;
     b->document_html=0;
     b->file_count=b->source_reads=b->source_cache_hits=0;
     css_init();
-    font_init(fs);
-    images_init(fs);
+    font_init_fs(fs);
+    images_init_fs(fs);
     html_view_text_lookup(live_text,b);
     html_view_style_lookup(live_style,b);html_view_markup_lookup(live_markup,b);html_view_object_lookup(markup_object,b);html_view_property_lookup(node_property,b);
     b->default_app_count=0;
@@ -832,15 +841,19 @@ static void initialize(cdfs *fs,void (*write)(const char *)) {
     js_value filesystem=js_object(&b->vm),kernel=js_object(&b->vm),display=js_object(&b->vm),settings=js_object(&b->vm);
     js_set(&b->vm,filesystem.number,"list",js_native(FS_LIST));
     js_set(&b->vm,filesystem.number,"readText",js_native(FS_READ_TEXT));
-    js_set(&b->vm,filesystem.number,"name",js_string(&b->vm,"CDFS",4));
+    js_set(&b->vm,filesystem.number,"name",js_string(&b->vm,b->fs->name,count(b->fs->name)));
     js_set(&b->vm,filesystem.number,"readOnly",(js_value){JS_BOOLEAN,1,0,0});
     js_set(&b->vm,kernel.number,"filesystem",filesystem);
     js_set(&b->vm,display.number,"availableResolutions",js_native(DISPLAY_RESOLUTIONS));
     js_set(&b->vm,display.number,"setResolution",js_native(DISPLAY_SET_RESOLUTION));
     js_set(&b->vm,display.number,"currentResolution",js_native(DISPLAY_CURRENT_RESOLUTION));
+    js_set(&b->vm,display.number,"brightness",js_native(DISPLAY_BRIGHTNESS));
+    js_set(&b->vm,display.number,"setBrightness",js_native(DISPLAY_SET_BRIGHTNESS));
+    js_set(&b->vm,display.number,"hardwareBacklightAvailable",js_native(DISPLAY_HARDWARE_BRIGHTNESS));
     js_set(&b->vm,settings.number,"getDefaultApp",js_native(DEFAULT_APP_GET));
     js_set(&b->vm,settings.number,"setDefaultApp",js_native(DEFAULT_APP_SET));
     js_set(&b->vm,kernel.number,"display",display);js_set(&b->vm,kernel.number,"settings",settings);
+    js_value boot=js_object(&b->vm);js_set(&b->vm,boot.number,"readLog",js_native(BOOT_LOG_READ));js_set(&b->vm,kernel.number,"boot",boot);
     js_set(&b->vm,window.number,"filesystem",filesystem);js_set(&b->vm,window.number,"kernel",kernel);
     js_set(&b->vm,0,"filesystem",filesystem);js_set(&b->vm,0,"kernel",kernel);
     js_set(&b->vm,0,"Date",js_native(DATE));
@@ -859,7 +872,7 @@ static void initialize(cdfs *fs,void (*write)(const char *)) {
     js_set(&b->vm,document.number,"querySelectorAll",js_native_bound(QUERY_ALL,(uint32_t)document.number));
     js_set(&b->vm,console.number,"log",js_native(LOG)); js_set(&b->vm,console.number,"error",js_native(CONSOLE_ERROR));
 }
-int browser_start(cdfs *fs,void (*write)(const char *)) {
+int browser_start_fs(fs *fs,void (*write)(const char *)) {
     initialize(fs,write);browser *b=&page;
     char *html; uint32_t size;
     b->write("Envy browser v0: /Envy/index.html\n");
@@ -883,6 +896,8 @@ int browser_start(cdfs *fs,void (*write)(const char *)) {
     else {b->write("Document scripts completed.\n");html_view_status("Local page loaded");}
     flush_dom(b);html_view_repaint();html_view_batch_end();return b->script_failures==0;
 }
+static fs cdfs_compat;
+int browser_start(cdfs *backend,void (*write)(const char *)){fs_from_cdfs(&cdfs_compat,backend);return browser_start_fs(&cdfs_compat,write);}
 #ifdef BOOT_IMAGE_TESTS
 static uint32_t visual_signature(browser *b){
     uint32_t hash=2166136261u;
@@ -1029,7 +1044,7 @@ static void test_write(const char *text){(void)text;}
 static uint32_t test_pixel(int32_t x,int32_t y){const framebuffer *fb=framebuffer_get();uint32_t raw=0;
     const volatile uint8_t *p=fb->pixels+y*fb->pitch+x*fb->bytes_per_pixel;for(uint32_t i=0;i<fb->bytes_per_pixel;i++)raw|=(uint32_t)p[i]<<(i*8);
     return (((raw>>fb->red_shift)&255)<<16)|(((raw>>fb->green_shift)&255)<<8)|((raw>>fb->blue_shift)&255);}
-int browser_self_test(cdfs *fs){
+int browser_self_test_fs(fs *fs){
 #define CHECK_BROWSER(condition,code) do{if(!(condition))return code;}while(0)
     initialize(fs,test_write);browser *b=&page;js_vm *vm=&b->vm;
     /* Exercise promises beyond every former method-ID range. */
@@ -1116,7 +1131,7 @@ int browser_self_test(cdfs *fs){
     console_toggle();CHECK_BROWSER(!console_open&&test_pixel(0,(int32_t)panel_y)==0x123456,556);
     return 0;
 }
-int browser_test_scripts(cdfs *fs,const char *html,const char *const *paths,uint32_t path_count,const char *verification){
+int browser_test_scripts_fs(fs *fs,const char *html,const char *const *paths,uint32_t path_count,const char *verification){
     initialize(fs,test_write);browser *b=&page;b->document_html=html;
     html_view_begin("Script integration tests","/Envy/index.html");html_view_render(html);
     html_view_batch_begin();int failure=0;
@@ -1128,6 +1143,8 @@ int browser_test_scripts(cdfs *fs,const char *html,const char *const *paths,uint
         if(b->vm.error)diagnostic(b,"(verification)",b->vm.error,b->vm.error_line);failure=(int)path_count+1;}
     flush_dom(b);html_view_batch_end();return failure;
 }
+int browser_self_test(cdfs *backend){fs_from_cdfs(&cdfs_compat,backend);return browser_self_test_fs(&cdfs_compat);}
+int browser_test_scripts(cdfs *backend,const char *html,const char *const *paths,uint32_t path_count,const char *verification){fs_from_cdfs(&cdfs_compat,backend);return browser_test_scripts_fs(&cdfs_compat,html,paths,path_count,verification);}
 int browser_test_verify(const char *source){browser *b=&page;html_view_batch_begin();int ok=js_eval(&b->vm,source,count(source))&&js_get(&b->vm,0,"__testPassed").number;
     if(!ok&&b->vm.error)diagnostic(b,"(verification)",b->vm.error,b->vm.error_line);flush_dom(b);html_view_batch_end();return ok;}
 void browser_test_advance(uint32_t ms){page.clock_ms+=ms;run_timers(&page);}

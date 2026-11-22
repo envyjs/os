@@ -1,10 +1,11 @@
 #include "images.h"
+#include "../FS/fs.h"
 #include "../Drivers/Video/framebuffer.h"
-static cdfs *filesystem;static uint8_t source_bytes[8u*1024u*1024u];
+static fs *filesystem;static uint8_t source_bytes[8u*1024u*1024u] __attribute__((section(".bss.noinit")));
 #define IMAGE_CACHE_BYTES (16u*1024u*1024u)
 #define IMAGE_CACHE_ENTRIES 32
 typedef struct {char path[256];image_surface image;uint32_t width,height,offset,bytes,stamp;int vector,active;} cache_entry;
-static cache_entry cache[IMAGE_CACHE_ENTRIES];static uint8_t cache_pixels[IMAGE_CACHE_BYTES];static uint32_t cache_stamp,decode_count;
+static cache_entry cache[IMAGE_CACHE_ENTRIES];static uint8_t cache_pixels[IMAGE_CACHE_BYTES] __attribute__((section(".bss.noinit")));static uint32_t cache_stamp,decode_count;
 static char lower(char c){return c>='A'&&c<='Z'?(char)(c+32):c;}
 static int same(const char *a,const char *b){while(*a&&*a==*b){a++;b++;}return *a==*b;}
 int images_resolve(const char *source,const char *base,char path[256]){
@@ -19,7 +20,7 @@ int images_resolve(const char *source,const char *base,char path[256]){
     if(out>1)out--;path[out]=0;
     return out>6&&lower(path[1])=='e'&&lower(path[2])=='n'&&lower(path[3])=='v'&&lower(path[4])=='y'&&path[5]=='/';
 }
-void images_init(cdfs *fs){filesystem=fs;for(uint32_t i=0;i<IMAGE_CACHE_ENTRIES;i++)cache[i].active=0;cache_stamp=decode_count=0;image_reset();}
+void images_init_fs(fs *fs){filesystem=fs;for(uint32_t i=0;i<IMAGE_CACHE_ENTRIES;i++)cache[i].active=0;cache_stamp=decode_count=0;image_reset();}
 uint32_t images_decode_count(void){return decode_count;}
 static void evict(void){uint32_t oldest=IMAGE_CACHE_ENTRIES;for(uint32_t i=0;i<IMAGE_CACHE_ENTRIES;i++)if(cache[i].active&&(oldest==IMAGE_CACHE_ENTRIES||cache[i].stamp<cache[oldest].stamp))oldest=i;
     if(oldest<IMAGE_CACHE_ENTRIES)cache[oldest].active=0;}
@@ -36,9 +37,9 @@ static uint32_t cache_space(uint32_t bytes){
 int images_load(const char *source,uint32_t width,uint32_t height,image_surface *result){
     *result=(image_surface){0};char path[256];if(!filesystem||!source||!*source||!images_resolve(source,"/Envy/index.html",path))return 0;
     for(uint32_t i=0;i<IMAGE_CACHE_ENTRIES;i++)if(cache[i].active&&same(path,cache[i].path)&&(!cache[i].vector||(width==cache[i].width&&height==cache[i].height))){cache[i].stamp=++cache_stamp;*result=cache[i].image;return 1;}
-    cdfs_node node;uint32_t got;
-    if(cdfs_lookup(filesystem,path,&node)||(node.flags&2)||!node.size||node.size>sizeof(source_bytes))return 0;
-    if(cdfs_read(filesystem,&node,0,source_bytes,node.size,&got)||got!=node.size)return 0;
+    fs_node node;uint32_t got;
+    if(fs_lookup(filesystem,path,&node)||(node.flags&2)||!node.size||node.size>sizeof(source_bytes))return 0;
+    if(fs_read(filesystem,&node,0,source_bytes,node.size,&got)||got!=node.size)return 0;
     image_surface decoded;decode_count++;if(!image_decode(source_bytes,got,width,height,&decoded))return 0;
     int vector=!(source_bytes[0]==137||(got>=2&&source_bytes[0]==255&&source_bytes[1]==216));
     uint32_t w=decoded.width,h=decoded.height;
@@ -86,3 +87,6 @@ void images_background(const css_style *style,int32_t x,int32_t y,uint32_t width
             uint32_t sx=(uint32_t)dx*image.width/(uint32_t)tile_width;const uint8_t *p=image.pixels+(sy*image.width+sx)*4;
             framebuffer_blend(px,py,(uint32_t)p[0]<<16|(uint32_t)p[1]<<8|p[2],p[3]);}}
 }
+
+static fs images_cdfs_compat;
+void images_init(cdfs *backend){fs_from_cdfs(&images_cdfs_compat,backend);images_init_fs(&images_cdfs_compat);}

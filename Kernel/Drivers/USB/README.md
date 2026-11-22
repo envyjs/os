@@ -10,9 +10,10 @@ Supported paths:
 - xHCI control, bulk, and polled interrupt transfers for USB 1.x, 2.0, and 3.x speeds, when controller DMA addresses fit below 4 GiB.
 - HID boot-protocol keyboards and mice, translated into the shared desktop input queue.
 - SCSI transparent Bulk-Only Mass Storage, including READ(10), WRITE(10), SYNCHRONIZE CACHE, and FAT32 mounting.
+- Ventoy Legacy BIOS ISO boot through its runtime handoff and fragmented ISO extent map.
 
 This is not support for every USB product. USB standardizes transport and device classes, but many products use vendor-specific protocols. The kernel does not yet enumerate hubs, run OHCI periodic/interrupt transfers, parse arbitrary HID report descriptors, or support hotplug, UASP, isochronous audio/video, printers, network adapters, cameras, or vendor-specific interfaces. Those require additional class drivers and, for vendor interfaces, device-specific protocol implementations.
 
-Transfers are polled because the kernel has no USB interrupt path yet. xHCI accepts up to four scratchpad buffers and 32-byte context formats; hosts requiring more scratchpads or 64-byte contexts are skipped. Currently enumerated devices must be directly attached, except full/low-speed root-port devices can be handed to an available EHCI companion controller.
+Transfers are polled because the kernel has no USB interrupt path yet. xHCI accepts up to 64 scratchpad buffers across controllers and both 32-byte and 64-byte context formats. Currently enumerated devices must be directly attached, except full/low-speed root-port devices can be handed to an available EHCI companion controller.
 
 Remaining general-purpose work: finish OHCI periodic schedules; implement hub descriptor/control requests and recursive child-port enumeration; add disconnect/reconnect lifecycle and address/slot reclamation; parse HID report descriptors for non-boot and composite input devices; then add classes such as UASP, audio, CDC networking, and printers. Covering every USB device would also require an open-ended set of vendor-specific drivers.

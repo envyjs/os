@@ -7,10 +7,14 @@ SECTIONS {
     .rodata : { *(.rodata*) }
     .data : { *(.data*) }
     ASSERT(. <= 0x1bf000, "Boot code exceeds stage-two memory budget")
+    .initrd : ALIGN(16) { *(.initrd) }
     . = ALIGN(16);
+    .noinit (NOLOAD) : { *(.bss.noinit) }
     __bss_start = .;
     .bss (NOLOAD) : { *(.bss*) *(COMMON) }
     __bss_end = .;
-    ASSERT(__bss_end <= 0xfa00000, "Boot BSS exceeds 250 MiB memory budget (256 MiB RAM required)")
+    .noinit (NOLOAD) : { *(.noinit*) }
+    __image_end = .;
+    ASSERT(__image_end <= 0x3fa00000, "Boot image exceeds 1 GiB physical address budget")
     /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note*) }
 }

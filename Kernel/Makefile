@@ -1,5 +1,7 @@
+ifeq ($(OS),Windows_NT)
 SHELL := cmd.exe
 .SHELLFLAGS := /c
+endif
 .DEFAULT_GOAL := all
 
 .PHONY: all boot

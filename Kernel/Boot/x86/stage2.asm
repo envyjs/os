@@ -1,6 +1,7 @@
 bits 16
 org 0x8000
 %include "layout.inc"
+%include "../../../Build/Boot/x86/payload_layout.inc"
 
 start:
     cli
@@ -134,12 +135,13 @@ payload_next:
     cld
     rep movsb
     pop ds
-    ; Discover a linear 800x600 direct-color VBE mode.
+    ; Discover the highest usable linear direct-color VBE mode.
     xor ax, ax
     mov ds, ax
     mov es, ax
     mov dword [0x5400], 0
     mov word [0x54f0], 0
+    mov dword [best_pixels], 0
     mov dword [0x5000], 'VBE2'
     mov di, 0x5000
     mov ax, 0x4f00
@@ -154,7 +156,7 @@ payload_next:
     mov cx, [fs:si]
     add si, 2
     cmp cx, 0xffff
-    je .video_done
+    je .select_mode
     mov [video_mode], cx
     push si
     push fs
@@ -178,6 +180,22 @@ payload_next:
     cmp byte [0x5219], 24
     jne .next_mode
 .record_mode:
+    ; Match the framebuffer's dimensions and 16 MiB composition-buffer cap.
+    movzx eax, word [0x5212]
+    cmp eax, 4096
+    ja .next_mode
+    movzx edx, word [0x5214]
+    cmp edx, 2048
+    ja .next_mode
+    imul eax, edx
+    cmp eax, 4194304
+    ja .next_mode
+    cmp eax, [best_pixels]
+    jbe .record_resolution
+    mov [best_pixels], eax
+    mov ax, [video_mode]
+    mov [best_mode], ax
+.record_resolution:
     ; Keep the BIOS-reported linear framebuffer modes for the kernel display API.
     ; Records are width/height pairs at 0x5500; cap the list below the BIOS font.
     push ax
@@ -222,12 +240,20 @@ payload_next:
     pop cx
     pop bx
     pop ax
-    cmp word [0x5212], 800
-    jne .next_mode
-    cmp word [0x5214], 600
-    jne .next_mode
-.set_mode:
-    mov bx, [video_mode]
+    jmp .next_mode
+.select_mode:
+    cmp dword [best_pixels], 0
+    je .video_done
+    ; Restore mode information for the selected mode; framebuffer_init reads it.
+    xor ax, ax
+    mov es, ax
+    mov cx, [best_mode]
+    mov di, 0x5200
+    mov ax, 0x4f01
+    int 0x10
+    cmp ax, 0x004f
+    jne .video_done
+    mov bx, [best_mode]
     or bx, 0x4000
     mov ax, 0x4f02
     int 0x10
@@ -238,6 +264,7 @@ payload_next:
 .next_mode:
     dec word [mode_budget]
     jnz .mode
+    jmp .select_mode
 .video_done:
     cli
     xor ax, ax
@@ -291,6 +318,8 @@ protected_start:
 boot_drive db 0
 sector_scale dw 1
 video_mode dw 0
+best_mode dw 0
+best_pixels dd 0
 mode_budget dw 0
 payload_remaining dw 0
 payload_chunk dw 0

@@ -1,12 +1,14 @@
 #include "font.h"
+#include "../FS/fs.h"
 #include "../Runtime/Font/ttf.h"
 #include "../Drivers/Video/framebuffer.h"
 typedef struct {char family[64],path[256];ttf_font font;int tried;} face;
 static face faces[24];static uint32_t face_count,used;
-static uint8_t memory[1536u*1024u];static cdfs *filesystem;
+static uint8_t memory[1536u*1024u];static fs *filesystem;
 typedef struct {const ttf_font *font;uint32_t glyph,size,offset;int32_t left,top,width,height;} glyph_bitmap;
 static glyph_bitmap glyphs[256];static uint32_t glyph_count,glyph_used,rasterizations;
-static uint8_t glyph_pixels[320u*1024u],glyph_scratch[512u*512u];
+/* Leave a small amount of the fixed low-memory budget for early-boot assets. */
+static uint8_t glyph_pixels[300u*1024u],glyph_scratch[512u*512u];
 uint32_t font_rasterization_count(void){return rasterizations;}
 static int space(char c){return c==' '||c=='\t'||c=='\n'||c=='\r';}
 static char lower(char c){return c>='A'&&c<='Z'?(char)(c+32):c;}
@@ -26,8 +28,8 @@ static int path(const char *url,const char *base,char *result){
 }
 static int load(uint32_t index){
     face *f=&faces[index];if(f->tried)return f->font.data!=0;f->tried=1;
-    cdfs_node node;uint32_t got;if(!filesystem||cdfs_lookup(filesystem,f->path,&node)||(node.flags&2)||node.size>sizeof(memory)-used)return 0;
-    if(cdfs_read(filesystem,&node,0,memory+used,node.size,&got)||got!=node.size||!ttf_init(&f->font,memory+used,got))return 0;
+    fs_node node;uint32_t got;if(!filesystem||fs_lookup(filesystem,f->path,&node)||(node.flags&2)||node.size>sizeof(memory)-used)return 0;
+    if(fs_read(filesystem,&node,0,memory+used,node.size,&got)||got!=node.size||!ttf_init(&f->font,memory+used,got))return 0;
     used+=got;return 1;
 }
 void font_face(const char *family,const char *sources,const char *stylesheet){
@@ -45,7 +47,7 @@ void font_face(const char *family,const char *sources,const char *stylesheet){
         if(face_count==24)return;face *f=&faces[face_count++];*f=(face){0};copy(f->family,name,sizeof(f->family));copy(f->path,resolved,sizeof(f->path));
     }
 }
-void font_init(cdfs *fs){filesystem=fs;face_count=used=0;
+void font_init_fs(fs *fs){filesystem=fs;face_count=used=0;
     glyph_count=glyph_used=rasterizations=0;
     font_face("Adwaita Sans","url('/Envy/Assets/fonts/AdwaitaSans-Regular.ttf')","/Envy/index.html");
     font_face("ReadexPro","url('/Envy/Assets/fonts/ReadexPro-Regular.ttf')","/Envy/index.html");
@@ -96,3 +98,6 @@ void font_draw(int font,int32_t x,int32_t top,uint32_t cp,uint32_t size,uint32_t
     }
     char text[2]={cp>=32&&cp<127?(char)cp:'?',0};framebuffer_text_size(x,top,text,color,size);
 }
+
+static fs font_cdfs_compat;
+void font_init(cdfs *backend){fs_from_cdfs(&font_cdfs_compat,backend);font_init_fs(&font_cdfs_compat);}

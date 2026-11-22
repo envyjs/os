@@ -7,7 +7,7 @@ enum { CDFS_OK = 0, CDFS_IO = -1, CDFS_INVALID = -2,
 /* Read exactly one 2048-byte block. Return zero on success. */
 typedef int (*cdfs_read_block)(void *context, uint32_t lba, uint8_t *buffer);
 typedef struct { uint32_t lba, size; uint8_t flags; } cdfs_node;
-typedef struct {
+typedef struct cdfs {
     cdfs_read_block read;
     void *context;
     uint32_t blocks;

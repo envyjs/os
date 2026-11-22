@@ -1,6 +1,7 @@
 #ifndef ENVY_USB_HC_INTERNAL_H
 #define ENVY_USB_HC_INTERNAL_H
 #include "usb.h"
+void usb_trace(const char *message);
 uint32_t usb_uhci_ports(usb_controller *controller);
 uint32_t usb_ohci_ports(usb_controller *controller);
 uint32_t usb_ehci_ports(usb_controller *controller);

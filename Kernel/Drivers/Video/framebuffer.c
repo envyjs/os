@@ -1,6 +1,8 @@
 #include "framebuffer.h"
 #include "../../Arch/x86/io.h"
 #include "../../Runtime/Image/image.h"
+#include <stddef.h>
+extern void *memset(void *destination, int value, size_t count);
 static framebuffer screen;
 extern const uint8_t bootlogo_start[],bootlogo_end[];
 static image_surface boot_logo;
@@ -16,8 +18,10 @@ void framebuffer_paint_region(int32_t x,int32_t y,uint32_t width,uint32_t height
     clip_left=x;clip_top=y;clip_right=x+(int32_t)width;clip_bottom=y+(int32_t)height;paint_opacity=opacity;
 }
 void framebuffer_paint_reset(void){clip_left=clip_top=0;clip_right=2147483647;clip_bottom=2147483647;paint_opacity=255;}
-static uint8_t frame_pixels[16u*1024u*1024u];static volatile uint8_t *front_pixels;static int composing;
+static uint8_t frame_pixels[16u*1024u*1024u] __attribute__((section(".bss.noinit")));static volatile uint8_t *front_pixels;static int composing,frame_pixels_initialized;
 static int rgb32;
+static uint32_t display_brightness=100,software_brightness=100,backlight_max;
+static volatile uint32_t *gpu_mmio;static uint32_t backlight_register;static int backlight_available,backlight_inverted;
 static uint32_t published_bytes;
 static uint32_t blur_pixels;
 static int damage_enabled,damage_count;static int32_t damage_left[2],damage_top[2],damage_right[2],damage_bottom[2];
@@ -31,10 +35,42 @@ static void copy_region(volatile uint8_t *to,const volatile uint8_t *from,int32_
     for(int32_t y=top;y<bottom;y++){uint32_t offset=(uint32_t)y*screen.pitch+(uint32_t)left*screen.bytes_per_pixel;copy_bytes(to+offset,from+offset,bytes);}
 }
 static uint32_t native_color(uint32_t rgb){
+    if(software_brightness<100){rgb=(((rgb>>16)&255)*software_brightness/100)<<16|
+        (((rgb>>8)&255)*software_brightness/100)<<8|((rgb&255)*software_brightness/100);}
     if(rgb32)return rgb&0xffffffu;
     return (((rgb>>16)&255)>>(8-screen.red_bits))<<screen.red_shift |
         (((rgb>>8)&255)>>(8-screen.green_bits))<<screen.green_shift |
         ((rgb&255)>>(8-screen.blue_bits))<<screen.blue_shift;
+}
+static uint32_t pci_config_read(uint32_t address,uint8_t offset){out32(0xcf8,address|(offset&0xfcu));return in32(0xcfc);}
+static void backlight_detect(void){
+    /* Support the T480's Kaby Lake-R UHD 620 only. Never initialize PWM or
+       change its polarity/clocking; use the firmware's already-active output. */
+    for(uint32_t device=0;device<32;device++){
+        uint32_t address=0x80000000u|(device<<11),identity=pci_config_read(address,0);
+        if((identity&0xffffu)!=0x8086u)continue;uint16_t id=(uint16_t)(identity>>16);
+        uint32_t class_code=pci_config_read(address,8)>>8;
+        if((id!=0x5916u&&id!=0x5917u&&id!=0x3ea0u)||(class_code&0xffff00u)!=0x030000u)continue;
+        uint32_t command=pci_config_read(address,4),bar=pci_config_read(address,0x10);
+        uint32_t bar_type=(bar>>1)&3u;if(!(command&2u)||(bar&1u)||(bar_type!=0u&&bar_type!=2u))continue;
+        if(((bar>>1)&3u)==2u&&pci_config_read(address,0x14))continue;
+        uint32_t base=bar&~15u;if(base<0x10000000u||base>0xf0000000u)continue;
+        volatile uint32_t *mmio=(volatile uint32_t *)(uintptr_t)base;
+        uint32_t cpu_enable=mmio[0x48250u/4u],cpu_ctl=mmio[0x48254u/4u];
+        uint32_t pch_enable=mmio[0xc8250u/4u],pch_ctl=mmio[0xc8254u/4u];
+        /* Kaby Lake-R is paired with a PCH PWM on common T480 panels. A CPU
+           PWM can also be left enabled by firmware, but may not drive the
+           internal panel. Prefer the PCH output when both are active. */
+        uint32_t max=pch_ctl>>16,duty=pch_ctl&0xffffu,reg=0xc8254u/4u;int inverted=!!(pch_enable&(1u<<29));
+        if(!(pch_enable&0x80000000u)||!max||max>65535u||duty>max){
+            max=cpu_ctl>>16;duty=cpu_ctl&0xffffu;reg=0x48254u/4u;inverted=!!(cpu_enable&(1u<<28));
+            if(!(cpu_enable&0x80000000u)||!max||max>65535u||duty>max)continue;
+        }
+        gpu_mmio=mmio;backlight_register=reg;backlight_max=max;backlight_available=1;
+        backlight_inverted=inverted;if(inverted)duty=max-duty;
+        display_brightness=(duty*100u+max/2)/max;if(display_brightness<10)display_brightness=10;if(display_brightness>100)display_brightness=100;
+        software_brightness=100;return;
+    }
 }
 static uint32_t console_x, console_y;
 static int32_t pointer_x,pointer_y;static int pointer_visible,pointer_enabled;
@@ -80,7 +116,7 @@ static int resolution_at(uint32_t wanted,uint32_t *width,uint32_t *height){
     if(!current_found&&index==wanted){*width=screen.width;*height=screen.height;return 1;}return 0;
 }
 int framebuffer_init(void) {
-    screen.pixels=0;front_pixels=0;composing=0;damage_enabled=0;
+    screen.pixels=0;front_pixels=0;composing=0;damage_enabled=0;frame_pixels_initialized=0;
     framebuffer_paint_reset();
     if(*(volatile uint32_t *)0x5400!=0x31454256) return 0;
     const uint8_t *info=(const uint8_t *)0x5200;
@@ -98,6 +134,7 @@ int framebuffer_init(void) {
         info[masks]+info[masks+1]>info[25]||info[masks+2]+info[masks+3]>info[25]||info[masks+4]+info[masks+5]>info[25]) return 0;
     screen=(framebuffer){(volatile uint8_t *)address,width,height,pitch,bytes,
         info[masks],info[masks+1],info[masks+2],info[masks+3],info[masks+4],info[masks+5]};
+    backlight_detect();
     vbe_dispi=vbe_read(VBE_ID)>=0xb0c0;
     rgb32=bytes==4&&screen.red_bits==8&&screen.red_shift==16&&screen.green_bits==8&&screen.green_shift==8&&screen.blue_bits==8&&screen.blue_shift==0;
     console_x=console_y=8;
@@ -105,7 +142,6 @@ int framebuffer_init(void) {
 }
 void framebuffer_boot_splash_start(void){
     if(!screen.pixels)return;
-    if(screen.width!=1024||screen.height!=768)framebuffer_set_resolution(1024,768);
     const framebuffer *fb=framebuffer_get();if(!fb)return;
     splash_active=1;splash_deferred_scene=0;splash_step=0;splash_pit_accum=0;splash_pit_last=splash_pit_counter();splash_previous_left=splash_previous_right=0;framebuffer_rect(0,0,fb->width,fb->height,0x000000);
     uint32_t bytes=(uint32_t)(bootlogo_end-bootlogo_start);
@@ -168,6 +204,7 @@ int framebuffer_set_resolution(uint32_t width,uint32_t height){
 }
 static void begin_frame(int preserve){
     if(!screen.pixels||composing)return;front_pixels=screen.pixels;
+    if(!frame_pixels_initialized){memset(frame_pixels,0,sizeof(frame_pixels));frame_pixels_initialized=1;}
     if(preserve){if(damage_enabled){for(int i=0;i<damage_count;i++)copy_region(frame_pixels,front_pixels,damage_left[i],damage_top[i],damage_right[i],damage_bottom[i]);copy_pointer_region(frame_pixels,front_pixels);}
         else copy_bytes(frame_pixels,front_pixels,screen.pitch*screen.height);}
     screen.pixels=frame_pixels;composing=1;framebuffer_cursor_restore();
@@ -192,6 +229,18 @@ void framebuffer_damage_regions(int32_t x1,int32_t y1,uint32_t w1,uint32_t h1,in
     if(w2&&h2){damage_set(1,x2,y2,w2,h2);damage_count=2;}damage_enabled=1;
 }
 uint32_t framebuffer_published_bytes(void){return published_bytes;}
+uint32_t framebuffer_brightness(void){return display_brightness;}
+int framebuffer_hardware_brightness_available(void){return backlight_available;}
+int framebuffer_set_brightness(uint32_t percent){
+    if(percent<10||percent>100)return 0;display_brightness=percent;
+    if(backlight_available){uint32_t value=gpu_mmio[backlight_register];uint32_t duty=(backlight_max*percent+50)/100;
+        if(backlight_inverted)duty=backlight_max-duty;
+        gpu_mmio[backlight_register]=(value&0xffff0000u)|duty;
+        uint32_t readback=gpu_mmio[backlight_register]&0xffffu;
+        if(readback==duty){software_brightness=100;return 1;}
+        backlight_available=0;}
+    software_brightness=percent;return 1;
+}
 uint32_t framebuffer_blur_pixels(void){return blur_pixels;}
 void framebuffer_reset_blur_pixels(void){blur_pixels=0;}
 void framebuffer_end_frame(void){
@@ -219,12 +268,11 @@ void framebuffer_end_frame(void){
             published_bytes+=(uint32_t)POINTER_WIDTH*POINTER_HEIGHT*screen.bytes_per_pixel;}
         screen.pixels=front_pixels;front_pixels=0;composing=0;damage_enabled=0;framebuffer_cursor_redraw();return;
     }
-    for(uint32_t y=0;y<screen.height;y++){uint32_t start=y*screen.pitch,end=start+screen.width*screen.bytes_per_pixel;
-        while(end-start>=4&&*(const volatile uint32_t *)(front_pixels+start)==*(const uint32_t *)(frame_pixels+start))start+=4;
-        while(start<end&&front_pixels[start]==frame_pixels[start])start++;
-        while(end-start>=4&&*(const volatile uint32_t *)(front_pixels+end-4)==*(const uint32_t *)(frame_pixels+end-4))end-=4;
-        while(end>start&&front_pixels[end-1]==frame_pixels[end-1])end--;
-        published_bytes+=end-start;copy_bytes(front_pixels+start,frame_pixels+start,end-start);}
+    /* A non-damage frame is a full scene repaint. Copy it in one bulk move;
+       scanning every pixel for changed spans costs more than publishing the
+       completed frame on the write-combined VBE framebuffer. */
+    uint32_t frame_bytes=screen.pitch*screen.height;
+    copy_bytes(front_pixels,frame_pixels,frame_bytes);published_bytes=frame_bytes;
     screen.pixels=front_pixels;front_pixels=0;composing=0;damage_enabled=0;framebuffer_cursor_redraw();
 }
 void framebuffer_cursor_restore(void) {
@@ -283,14 +331,18 @@ static void put_pixel(int32_t x,int32_t y,uint32_t rgb) {
 void framebuffer_pixel(int32_t x,int32_t y,uint32_t rgb){framebuffer_blend(x,y,rgb,255);}
 void framebuffer_blend(int32_t x,int32_t y,uint32_t rgb,uint8_t coverage) {
     if(x<clip_left||y<clip_top||x>=clip_right||y>=clip_bottom)return;
-    coverage=(uint8_t)(((uint32_t)coverage*paint_opacity+127)/255);
+    uint32_t opacity_product=(uint32_t)coverage*paint_opacity+127u;
+    coverage=(uint8_t)((opacity_product+1u+(opacity_product>>8))>>8);
     if(!screen.pixels||x<0||y<0||(uint32_t)x>=screen.width||(uint32_t)y>=screen.height||!coverage)return;
     if(coverage==255){put_pixel(x,y,rgb);return;}
     volatile uint8_t *p=screen.pixels+(uint32_t)y*screen.pitch+(uint32_t)x*screen.bytes_per_pixel;uint32_t old=0;
     if(rgb32){old=*(volatile uint32_t *)p;uint32_t inverse=255-coverage;
-        uint32_t red=(((rgb>>16)&255)*coverage+((old>>16)&255)*inverse+127)/255;
-        uint32_t green=(((rgb>>8)&255)*coverage+((old>>8)&255)*inverse+127)/255;
-        uint32_t blue=((rgb&255)*coverage+(old&255)*inverse+127)/255;
+        uint32_t red_mix=((rgb>>16)&255)*coverage+((old>>16)&255)*inverse+127;
+        uint32_t green_mix=((rgb>>8)&255)*coverage+((old>>8)&255)*inverse+127;
+        uint32_t blue_mix=(rgb&255)*coverage+(old&255)*inverse+127;
+        uint32_t red=(red_mix+1+(red_mix>>8))>>8;
+        uint32_t green=(green_mix+1+(green_mix>>8))>>8;
+        uint32_t blue=(blue_mix+1+(blue_mix>>8))>>8;
         *(volatile uint32_t *)p=(red<<16)|(green<<8)|blue;return;}
     for(uint32_t i=0;i<screen.bytes_per_pixel;i++)old|=(uint32_t)p[i]<<(i*8);
     uint32_t result=0;uint8_t bits[3]={screen.blue_bits,screen.green_bits,screen.red_bits},shifts[3]={screen.blue_shift,screen.green_shift,screen.red_shift};
@@ -328,7 +380,7 @@ void framebuffer_image(const uint8_t *rgba,uint32_t source_width,uint32_t source
     for(int32_t py=top;py<bottom;py++){uint32_t sy=(uint32_t)(py-y)*source_height/height,sx=first/width,remainder=first%width;
         volatile uint8_t *destination=screen.pixels+(uint32_t)py*screen.pitch+(uint32_t)left*screen.bytes_per_pixel;
         for(int32_t px=left;px<right;px++){const uint8_t *pixel=rgba+(sy*source_width+sx)*4;uint32_t color=(uint32_t)pixel[0]<<16|(uint32_t)pixel[1]<<8|pixel[2];
-            if(rgb32&&paint_opacity==255&&pixel[3]==255)*(volatile uint32_t *)destination=color;
+            if(rgb32&&paint_opacity==255&&pixel[3]==255&&software_brightness==100)*(volatile uint32_t *)destination=color;
             else if(pixel[3])framebuffer_blend(px,py,color,pixel[3]);
             destination+=screen.bytes_per_pixel;sx+=step;remainder+=remainder_step;if(remainder>=width){remainder-=width;sx++;}}
     }
@@ -376,7 +428,7 @@ void framebuffer_backdrop(int32_t x,int32_t y,uint32_t width,uint32_t height,uin
             uint32_t old=blur?0:backdrop_rgb(px,py),rgb=0;if(blur)blur_pixels++;
             for(uint32_t c=0;c<3;c++){uint32_t channel=blur?(blur_sums[((uint32_t)(px-left)/2)*3+c]+count/2)/count:(old>>(c*8))&255;
                 channel=(channel*brightness+500)/1000;if(channel>255)channel=255;rgb|=channel<<(c*8);}
-            framebuffer_blend(px,py,rgb,255);
+            if(paint_opacity==255)put_pixel(px,py,rgb);else framebuffer_blend(px,py,rgb,255);
         }
     }
 }

@@ -254,6 +254,25 @@ DMA, IRQ-driven transfers, AHCI-only SATA controllers, USB optical drives,
 PCI MMIO IDE controllers, and physical hardware validation are future work.
 SATA drives exposed through IDE compatibility mode use this ATAPI path.
 
+USB mass-storage devices can also provide the boot ISO. The kernel probes
+UHCI/OHCI/EHCI and xHCI controllers, binds SCSI transparent Bulk-Only Mass
+Storage interfaces, and adapts their 512-byte sectors to CDFS's 2048-byte
+blocks. xHCI covers USB 3.x when the firmware leaves a supported controller
+accessible. This starts after the BIOS has loaded the boot stages, so the
+machine still needs legacy BIOS/CSM USB-HDD boot support. Write
+`Build/Boot/x86/boot.iso` directly to the USB drive; this overwrites it.
+Current enumeration covers devices attached directly to root ports. Hubs,
+UASP-only devices, UEFI boot, and hardware-specific compatibility are not
+supported. For Ventoy Legacy BIOS boot, the image marks itself compatible,
+reads Ventoy's low-memory handoff and ISO extent map, identifies the USB disk,
+and translates CDFS reads through those extents. This does not add a UEFI boot
+path; UEFI-only systems still need a direct raw-written image and BIOS/CSM.
+
+The BIOS boot stage scans the VBE direct-color mode list and selects the mode
+with the most pixels that fits the kernel framebuffer limits (4096 by 2048,
+with a 16 MiB composition buffer). The boot splash keeps that selected mode
+instead of switching to a fixed 1024 by 768 mode.
+
 Run `make test` for headless QEMU tests of the driver. It builds a separate
 ISO under `Build/Tests/CDFS/`, reads it through native ATAPI into a test-only
 RAM fixture, mutates only that fixture, and returns success

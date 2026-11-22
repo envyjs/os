@@ -14,11 +14,22 @@
 typedef struct {usb_controller *hc;uint8_t address,low_speed,configured;uint16_t ep0_packet;uint32_t port;
     usb_interface_info interfaces[USB_MAX_INTERFACES];uint32_t interface_count;} usb_device_state;
 typedef struct {usb_controller *hc;uint8_t address,low_speed;uint16_t in_packet,out_packet;} usb_msc_link;
-typedef struct {usb_controller *hc;uint8_t address,endpoint,low_speed,mouse,interval;uint16_t packet;uint8_t report[64];} usb_hid_link;
+typedef struct {usb_controller *hc;uint8_t address,endpoint,low_speed,mouse,interval,reported;uint16_t packet;uint8_t report[64];} usb_hid_link;
 static usb_device_state devices[USB_MAX_DEVICES];static uint32_t device_count;
 static usb_msc_link msc_links[USB_MAX_STORAGE];static usb_msc_device storage[USB_MAX_STORAGE];static uint32_t storage_count;
 static usb_hid_link hid_links[USB_MAX_DEVICES*2];static uint32_t hid_count;
+static uint32_t msc_interfaces,msc_probe_errors;
+static uint32_t last_enumeration_error;
+static usb_trace_callback trace_callback;
 static int msc_transfer(void *context,uint8_t endpoint,void *buffer,uint32_t bytes,uint32_t *actual);
+void usb_set_trace_callback(usb_trace_callback callback){trace_callback=callback;}
+void usb_trace(const char *message){if(trace_callback)trace_callback(message);}
+static uint32_t descriptor_transfer_error(const usb_controller *controller,uint32_t fallback) {
+    if(!controller||controller->kind!=USB_CONTROLLER_XHCI||!controller->last_transfer_code)return fallback;
+    if(controller->last_transfer_code==0xffu)return 455u;
+    if(controller->last_transfer_code==0xfeu)return 454u;
+    return 200u+controller->last_transfer_code;
+}
 
 static uint32_t pci_read(uint32_t address, uint8_t offset) {
     out32(PCI_CONFIG_ADDRESS, address | (offset & 0xfcu));
@@ -111,9 +122,10 @@ static int controller_probe(uint8_t bus, uint8_t device, uint8_t function,
 
 uint32_t usb_init(usb_controller *controllers, uint32_t capacity) {
     if (!controllers || !capacity) return 0;
+    usb_trace("USB: scanning PCI host controllers\n");
     if (capacity > USB_MAX_CONTROLLERS) capacity = USB_MAX_CONTROLLERS;
     uint32_t count = 0;
-    device_count=storage_count=hid_count=0;usb_hid_reset();
+    device_count=storage_count=hid_count=msc_interfaces=msc_probe_errors=last_enumeration_error=0;usb_hid_reset();
     uint32_t xhci_count=0,ohci_count=0;
     for (uint32_t bus = 0; bus < 256 && count < capacity; ++bus) {
         for (uint32_t device = 0; device < 32 && count < capacity; ++device) {
@@ -137,17 +149,25 @@ uint32_t usb_init(usb_controller *controllers, uint32_t capacity) {
                     case USB_CONTROLLER_XHCI:(void)usb_xhci_start(&controllers[count]);break;
                     default:break;
                     }
+                    usb_trace(controllers[count].kind==USB_CONTROLLER_XHCI
+                        ?(controllers[count].ready?"USB: xHCI controller ready\n":"USB: xHCI controller failed to start\n")
+                        :"USB: host controller initialized\n");
                     ++count;
                 }
             }
         }
     }
+    usb_trace("USB: enumerating connected devices\n");
     for(uint32_t i=0;i<count;i++)if(controllers[i].ready){
         for(uint32_t port=0;port<controllers[i].ports&&port<32;port++){
             if(!(controllers[i].connected_ports&(1u<<port))||device_count>=USB_MAX_DEVICES)continue;
             uint8_t address=0,low=0;uint16_t packet=8;
+            usb_trace("USB: probing connected root port\n");
             if(controllers[i].kind==USB_CONTROLLER_XHCI){
-                if(usb_xhci_prepare_port(&controllers[i],port,&address,&packet,&low))continue;
+                if(usb_xhci_prepare_port(&controllers[i],port,&address,&packet,&low)){
+                    last_enumeration_error=100u+controllers[i].port_error_stage;continue;
+                }
+                usb_trace("USB: requesting initial device descriptor\n");
             }else if(controllers[i].kind==USB_CONTROLLER_UHCI){
                 low=(uint8_t)((in16((uint16_t)(controllers[i].base+0x10u+port*2u))>>8)&1u);
             }else if(controllers[i].kind==USB_CONTROLLER_EHCI){
@@ -158,27 +178,42 @@ uint32_t usb_init(usb_controller *controllers, uint32_t capacity) {
             usb_device_state *d=&devices[device_count];*d=(usb_device_state){.hc=&controllers[i],.address=address,
                 .low_speed=low,.ep0_packet=packet,.port=port};
             uint8_t descriptor[18]={0},setup[8]={0x80,6,0,1,0,0,8,0};
-            if(usb_control_transfer(d->hc,address,0,packet,low,setup,descriptor,8))continue;
+            /* SuperSpeed fixes EP0 at 512 bytes, so request the complete
+               descriptor immediately instead of issuing a second control TD. */
+            uint8_t initial_length=(uint8_t)(controllers[i].kind==USB_CONTROLLER_XHCI&&packet==512?18:8);
+            setup[6]=initial_length;
+            if(usb_control_transfer(d->hc,address,0,packet,low,setup,descriptor,initial_length)){
+                last_enumeration_error=descriptor_transfer_error(&controllers[i],20u);continue;
+            }
             uint16_t max_packet=descriptor[7];if(controllers[i].kind==USB_CONTROLLER_XHCI&&max_packet==9)max_packet=512;
-            if(max_packet!=8&&max_packet!=16&&max_packet!=32&&max_packet!=64&&max_packet!=512)continue;
-            if(low&&max_packet!=8)continue;
+            if(max_packet!=8&&max_packet!=16&&max_packet!=32&&max_packet!=64&&max_packet!=512){last_enumeration_error=21;continue;}
+            if(low&&max_packet!=8){last_enumeration_error=21;continue;}
             d->ep0_packet=max_packet;
-            setup[6]=18;if(usb_control_transfer(d->hc,address,0,max_packet,low,setup,descriptor,18))continue;
+            if(initial_length==8){
+                usb_trace("USB: requesting full device descriptor\n");
+                setup[6]=18;if(usb_control_transfer(d->hc,address,0,max_packet,low,setup,descriptor,18)){
+                    last_enumeration_error=descriptor_transfer_error(&controllers[i],22u);continue;
+                }
+            }
             if(controllers[i].kind!=USB_CONTROLLER_XHCI){
                 uint8_t new_address=(uint8_t)(1+(device_count%120));uint8_t set_address[8]={0,5,new_address,0,0,0,0,0};
                 if(usb_control_transfer(d->hc,address,0,max_packet,low,set_address,0,0))continue;
                 d->address=new_address;for(uint32_t wait=0;wait<50000;wait++)__asm__ volatile("pause");
             }
             uint8_t config_head[9]={0};setup[0]=0x80;setup[1]=6;setup[2]=0;setup[3]=2;setup[4]=0;setup[5]=0;setup[6]=9;setup[7]=0;
-            if(usb_control_transfer(d->hc,d->address,0,max_packet,low,setup,config_head,9))continue;
+            usb_trace("USB: requesting configuration descriptor header\n");
+            if(usb_control_transfer(d->hc,d->address,0,max_packet,low,setup,config_head,9)){
+                last_enumeration_error=descriptor_transfer_error(&controllers[i],24u);continue;
+            }
             uint16_t config_length=(uint16_t)(config_head[2]|((uint16_t)config_head[3]<<8));
-            if(config_length<9||config_length>USB_CONFIG_MAX)continue;
+            if(config_length<9||config_length>USB_CONFIG_MAX){last_enumeration_error=25;continue;}
             uint8_t config[USB_CONFIG_MAX];setup[6]=(uint8_t)config_length;setup[7]=(uint8_t)(config_length>>8);
-            if(usb_control_transfer(d->hc,d->address,0,max_packet,low,setup,config,config_length))continue;
+            usb_trace("USB: requesting full configuration descriptor\n");
+            if(usb_control_transfer(d->hc,d->address,0,max_packet,low,setup,config,config_length)){last_enumeration_error=26;continue;}
             uint32_t interfaces=usb_parse_configuration(config,config_length,d->interfaces,USB_MAX_INTERFACES);
-            if(!interfaces)continue;d->interface_count=interfaces;
+            if(!interfaces){last_enumeration_error=27;continue;}d->interface_count=interfaces;
             uint8_t set_config[8]={0,9,config[5],0,0,0,0,0};
-            if(usb_control_transfer(d->hc,d->address,0,max_packet,low,set_config,0,0))continue;
+            if(usb_control_transfer(d->hc,d->address,0,max_packet,low,set_config,0,0)){last_enumeration_error=28;continue;}
             d->configured=1;
             for(uint32_t j=0;j<interfaces;j++){
                 usb_interface_info *in=&d->interfaces[j];
@@ -189,10 +224,13 @@ uint32_t usb_init(usb_controller *controllers, uint32_t capacity) {
                     request[1]=0x0a;request[2]=0;request[3]=0;(void)usb_control_transfer(d->hc,d->address,0,max_packet,low,request,0,0);
                     hid_links[hid_count++]=(usb_hid_link){.hc=d->hc,.address=d->address,.endpoint=in->interrupt_in.address,
                         .low_speed=low,.mouse=(uint8_t)(in->protocol==USB_HID_MOUSE),.interval=in->interrupt_in.interval,.packet=in->interrupt_in.max_packet};
+                    if(in->protocol==USB_HID_MOUSE)usb_trace("USB: HID mouse endpoint bound\n");
                 }else if(in->class_code==USB_CLASS_MASS_STORAGE&&storage_count<USB_MAX_STORAGE){
+                    ++msc_interfaces;
                     usb_msc_link *link=&msc_links[storage_count];*link=(usb_msc_link){.hc=d->hc,.address=d->address,.low_speed=low,
                         .in_packet=in->bulk_in.max_packet,.out_packet=in->bulk_out.max_packet};
                     if(!usb_msc_probe(&storage[storage_count],link,msc_transfer,in))storage_count++;
+                    else ++msc_probe_errors;
                 }
             }
             ++device_count;
@@ -247,10 +285,15 @@ static int msc_transfer(void *context,uint8_t endpoint,void *buffer,uint32_t byt
 }
 uint32_t usb_storage_count(void){return storage_count;}
 usb_msc_device *usb_storage_get(uint32_t index){return index<storage_count?&storage[index]:0;}
+uint32_t usb_device_count(void){return device_count;}
+uint32_t usb_msc_interface_count(void){return msc_interfaces;}
+uint32_t usb_msc_probe_failures(void){return msc_probe_errors;}
+uint32_t usb_last_enumeration_error(void){return last_enumeration_error;}
 void usb_poll(void){
     for(uint32_t i=0;i<hid_count;i++){usb_hid_link *h=&hid_links[i];uint32_t actual=0;
         if(!usb_interrupt_transfer(h->hc,h->address,h->endpoint,h->packet,h->low_speed,h->interval,h->report,h->packet,&actual)&&actual){
-            if(h->mouse)(void)usb_hid_mouse_report(h->report,actual);else(void)usb_hid_keyboard_report(h->report,actual);
+            if(h->mouse){if(!h->reported){usb_trace("USB: HID mouse report received\n");h->reported=1;}(void)usb_hid_mouse_report(h->report,actual);}
+            else(void)usb_hid_keyboard_report(h->report,actual);
         }
     }
 }

@@ -41,6 +41,7 @@ static paint_command commands[MAX_PAINT_COMMANDS];static uint32_t order[MAX_PAIN
 static css_style paint_backgrounds[512];static int32_t background_x[512],background_y[512];static uint32_t background_width[512],background_height[512];static char paint_sources[512][256];
 static uint32_t background_count,source_count;static int collecting;static int32_t paint_z;
 static int scene_order_ready,partial_scene;static uint32_t sorted_order_count,dirty_count;static int32_t region_left[2],region_top[2],region_right[2],region_bottom[2];static int32_t dirty_left,dirty_top,dirty_right,dirty_bottom;
+static int hover_damage_pending;static int32_t hover_damage_left,hover_damage_top,hover_damage_right,hover_damage_bottom;
 static int32_t paint_left,paint_top,paint_right=2147483647,paint_bottom=2147483647;static uint8_t paint_opacity=255;
 static paint_command *command(int type){if(command_count==MAX_PAINT_COMMANDS)return 0;paint_command *c=&commands[command_count++];*c=(paint_command){.type=type,.z=paint_z,.left=paint_left,.top=paint_top,.right=paint_right,.bottom=paint_bottom,.opacity=paint_opacity};return c;}
 static void paint_box(const css_style *s,int32_t x,int32_t y,uint32_t width,uint32_t height){
@@ -366,16 +367,38 @@ int html_view_pointer(int32_t x,int32_t y,uint8_t buttons){
     uint32_t previous_path[32],previous_count=hover_count;for(uint32_t j=0;j<previous_count;j++)previous_path[j]=hover_path[j];int active_changed=(hover_buttons^buttons)&1;
     uint32_t path[32],count=0;int i=pointer_box(x,y);while(i>=0&&count<32){path[count++]=boxes[i].serial;uint32_t parent=boxes[i].parent;i=-1;for(uint32_t j=0;j<box_count;j++)if(boxes[j].serial==parent){i=(int)j;break;}}
     int changed=hover_count!=count||((hover_buttons^buttons)&1);for(uint32_t j=0;j<count;j++){if(hover_path[j]!=path[j])changed=1;hover_path[j]=path[j];}hover_count=count;hover_buttons=buttons;
-    if(changed){int paint_changed=0;dirty_left=(int32_t)viewport_width;dirty_top=(int32_t)viewport_height;dirty_right=dirty_bottom=0;
+    if(changed){int paint_changed=0;uint8_t changed_serial[2048]={0};
+        /* Build the changed hover/active path once. The former inner loop
+           rescanned both paths for every ancestor of every layout node. */
+        for(uint32_t k=0;k<previous_count;k++){
+            int still_present=0;for(uint32_t j=0;j<count;j++)if(previous_path[k]==path[j]){still_present=1;break;}
+            if(!still_present&&previous_path[k]<sizeof(changed_serial))changed_serial[previous_path[k]]=1;
+        }
+        for(uint32_t k=0;k<count;k++){
+            int was_present=0;for(uint32_t j=0;j<previous_count;j++)if(path[k]==previous_path[j]){was_present=1;break;}
+            if((!was_present||active_changed)&&path[k]<sizeof(changed_serial))changed_serial[path[k]]=1;
+        }
+        dirty_left=(int32_t)viewport_width;dirty_top=(int32_t)viewport_height;dirty_right=dirty_bottom=0;
         for(uint32_t j=1;j<layout_count;j++){layout_node *n=&layout_nodes[j];if(same(n->tag,"#text"))continue;css_style computed;
-            int affected=0;for(int ancestor=(int)j;ancestor>=0&&!affected;ancestor=layout_nodes[ancestor].parent){uint32_t serial=layout_nodes[ancestor].serial;int before=0,after=0;for(uint32_t k=0;k<previous_count;k++)if(previous_path[k]==serial)before=1;for(uint32_t k=0;k<count;k++)if(path[k]==serial)after=1;if(before!=after||(active_changed&&after))affected=1;}if(!affected)continue;
+            int affected=0;for(int ancestor=(int)j;ancestor>=0&&!affected;ancestor=layout_nodes[ancestor].parent){uint32_t serial=layout_nodes[ancestor].serial;if(serial<sizeof(changed_serial)&&changed_serial[serial])affected=1;}if(!affected)continue;
             css_compute(&n->element,&layout_nodes[n->parent].css,n->inline_css,viewport_width,viewport_height,&computed);
             int different=computed.hidden!=n->css.hidden||!same(computed.font_family,n->css.font_family)||!same(computed.background_image,n->css.background_image);
             for(uint32_t k=0;k<CSS_PROPERTIES;k++)if(computed.value[k]!=n->css.value[k])different=1;
-            if(different){int simple=!computed.hidden&&!n->css.hidden&&same(computed.font_family,n->css.font_family)&&same(computed.background_image,n->css.background_image)&&computed.gradient_count==n->css.gradient_count&&n->background_slot>=0;
-                for(uint32_t k=0;k<CSS_PROPERTIES;k++)if(computed.value[k]!=n->css.value[k]&&k!=CSS_BACKGROUND&&k!=CSS_BACKGROUND_ALPHA&&k!=CSS_BORDER_COLOR&&k!=CSS_BORDER_ALPHA)simple=0;
+                if(different){int simple=!computed.hidden&&!n->css.hidden&&same(computed.font_family,n->css.font_family)&&same(computed.background_image,n->css.background_image)&&computed.gradient_count==n->css.gradient_count;
+                int repaint_region=simple,color_changed=0;
+                for(uint32_t k=0;k<CSS_PROPERTIES;k++)if(computed.value[k]!=n->css.value[k]){
+                    if(k==CSS_COLOR)color_changed=1;
+                    else if(k!=CSS_BACKGROUND&&k!=CSS_BACKGROUND_ALPHA&&k!=CSS_BORDER_COLOR&&k!=CSS_BORDER_ALPHA)simple=0;
+                }
                 if(!simple){html_view_repaint();return 1;}
-                n->css=computed;paint_backgrounds[n->background_slot]=computed;paint_changed=1;if(n->x<dirty_left)dirty_left=n->x;if(n->y<dirty_top)dirty_top=n->y;if(n->x+n->w>dirty_right)dirty_right=n->x+n->w;if(n->y+n->h>dirty_bottom)dirty_bottom=n->y+n->h;
+                if(repaint_region&&color_changed){int32_t left=n->x-4,top=n->y-4,right=n->x+n->w+4,bottom=n->y+n->h+4;
+                    if(left<0)left=0;if(top<0)top=0;if(right>(int32_t)viewport_width)right=(int32_t)viewport_width;if(bottom>(int32_t)viewport_height)bottom=(int32_t)viewport_height;
+                    if(!hover_damage_pending){hover_damage_left=left;hover_damage_top=top;hover_damage_right=right;hover_damage_bottom=bottom;}
+                    else{if(left<hover_damage_left)hover_damage_left=left;if(top<hover_damage_top)hover_damage_top=top;
+                        if(right>hover_damage_right)hover_damage_right=right;if(bottom>hover_damage_bottom)hover_damage_bottom=bottom;}hover_damage_pending=1;}
+                if(color_changed){html_view_repaint();return 1;}
+                n->css=computed;if(n->background_slot>=0)paint_backgrounds[n->background_slot]=computed;paint_changed=1;
+                if(n->x<dirty_left)dirty_left=n->x;if(n->y<dirty_top)dirty_top=n->y;if(n->x+n->w>dirty_right)dirty_right=n->x+n->w;if(n->y+n->h>dirty_bottom)dirty_bottom=n->y+n->h;
             }
         }
         if(paint_changed){partial_scene=1;dirty_count=1;region_left[0]=dirty_left;region_top[0]=dirty_top;region_right[0]=dirty_right;region_bottom[0]=dirty_bottom;
@@ -742,7 +765,8 @@ static void render_markup(const char *html,const style *parent,const css_element
 void html_view_repaint(void) {
     if(batch_depth){paint_pending=1;if(framebuffer_boot_splash_active())framebuffer_boot_splash_update();return;}paints++;
     if(!framebuffer_get())return;int moving=move_repaint_pending;move_repaint_pending=0;
-    if(!moving){framebuffer_begin_scene();full_repaints++;}cursor_y=0;hit_count=0;
+    int hover_partial=hover_damage_pending;hover_damage_pending=0;
+    if(!moving&&!hover_partial){framebuffer_begin_scene();full_repaints++;}cursor_y=0;hit_count=0;
     box_count=serial_next=0;css_state_lookup(state_matches);
     paint_left=paint_top=0;paint_right=(int32_t)viewport_width;paint_bottom=(int32_t)viewport_height;paint_opacity=255;
     collecting=1;partial_scene=0;command_count=background_count=source_count=0;
@@ -792,6 +816,8 @@ void html_view_repaint(void) {
                 dirty_count==2?region_left[1]:0,dirty_count==2?region_top[1]:0,dirty_count==2?(uint32_t)(region_right[1]-region_left[1]):0,dirty_count==2?(uint32_t)(region_bottom[1]-region_top[1]):0);framebuffer_begin_frame();}
         else{framebuffer_begin_scene();full_repaints++;}
     }
+    if(hover_partial&&!moving){dirty_count=1;region_left[0]=hover_damage_left;region_top[0]=hover_damage_top;region_right[0]=hover_damage_right;region_bottom[0]=hover_damage_bottom;
+        framebuffer_damage_region(region_left[0],region_top[0],(uint32_t)(region_right[0]-region_left[0]),(uint32_t)(region_bottom[0]-region_top[0]));framebuffer_begin_frame();partial_scene=1;}
     paint_scene();framebuffer_end_frame();partial_scene=0;
     int clamped=scroll_position(&page_x,0,page_max_x)|scroll_position(&page_y,0,page_max_y);
     if(clamped)html_view_repaint();

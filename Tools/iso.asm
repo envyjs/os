@@ -1,10 +1,8 @@
-; Minimal ISO 9660 level-1 image with a BIOS El Torito no-emulation entry.
+; Minimal BIOS El Torito wrapper. Runtime files are in the embedded initramfs.
 ; Invoked by mkimage.bat from Kernel/Boot/x86; paths are NASM string macros.
 bits 32
 %include "layout.inc"
-%ifdef ENVY_TREE
-%include ENVY_TREE
-%endif
+%include "../../../Build/Boot/x86/payload_layout.inc"
 %macro be16 1
     dw (((%1) & 0xff) << 8) | (((%1) >> 8) & 0xff)
 %endmacro
@@ -54,17 +52,13 @@ pvd:
     both16 1
     both16 1
     both16 2048
-%ifdef ENVY_TREE
-    both32 PATH_BYTES
-    dd L_TABLE, 0
-    be32 M_TABLE
-%else
     both32 22
     dd 20, 0
     be32 21
-%endif
     dd 0
     directory_record 22, 2048, 2, 0
+    times 574-($-pvd) db ' '
+    db 'VENTOY COMPATIBLE'
     times 813-($-pvd) db ' '
     times 4 db '2026100900000000', 0
     db 1, 0
@@ -114,9 +108,6 @@ block 22
     directory_record BOOT_LBA, (STAGE2_SECTORS+1)*2048, 0, 'BOOT.BIN;1'
     directory_record 19, 2048, 0, 'BOOT.CAT;1'
     directory_record 23, 2048, 2, 'DOCS'
-%ifdef ENVY_TREE
-    directory_record ENVY_LBA, ENVY_SIZE, 2, 'ENVY'
-%endif
 block 23
     directory_record 23, 2048, 2, 0
     directory_record 22, 2048, 2, 1
@@ -133,9 +124,4 @@ block README_LBA
 file_start:
     incbin README
 file_end:
-%ifdef ENVY_TREE
-block ISO_BASE_BLOCKS
-envy_body
-%else
 block ISO_BLOCKS
-%endif

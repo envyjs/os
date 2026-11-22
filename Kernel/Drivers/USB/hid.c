@@ -139,7 +139,8 @@ int usb_hid_keyboard_report(const uint8_t *report, uint32_t length) {
 
 int usb_hid_mouse_report(const uint8_t *report, uint32_t length) {
     if(!report||length<3)return 0;
-    int32_t dx=(int8_t)report[1],dy=-(int32_t)(int8_t)report[2];
+    /* HID mouse Y is positive down, matching the framebuffer coordinate space. */
+    int32_t dx=(int8_t)report[1],dy=(int8_t)report[2];
     int32_t wheel=length>=4?(int8_t)report[3]:0;
     input_pointer_delta(dx,dy,report[0]&7u,wheel);return 1;
 }

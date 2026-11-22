@@ -8,6 +8,8 @@ typedef struct {
 } input_event;
 void input_reset(uint32_t width,uint32_t height);
 int input_init(uint32_t width,uint32_t height);
+int input_synaptics_active(void);
+int input_trackpoint_active(void);
 /* Decode controller bytes independently of port I/O for guest regression tests. */
 void input_feed(uint8_t status,uint8_t byte);
 /* Select the packet format after querying the mouse's PS/2 device ID. */

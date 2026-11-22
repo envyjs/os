@@ -37,12 +37,24 @@ void *memmove(void *destination,const void *source,size_t count) {
 void *memcpy(void *destination, const void *source, size_t count) {
     unsigned char *dst = destination;
     const unsigned char *src = source;
-    for (size_t i = 0; i < count; ++i) dst[i] = src[i];
+    size_t words = count >> 2;
+    __asm__ volatile("cld; rep movsl"
+                     : "+D"(dst), "+S"(src), "+c"(words)
+                     :
+                     : "cc", "memory");
+    for (size_t i = count & 3; i; --i) *dst++ = *src++;
     return destination;
 }
 void *memset(void *destination, int value, size_t count) {
     unsigned char *dst = destination;
-    for (size_t i = 0; i < count; ++i) dst[i] = (unsigned char)value;
+    uint32_t byte = (uint8_t)value;
+    uint32_t pattern = byte * 0x01010101u;
+    size_t words = count >> 2;
+    __asm__ volatile("cld; rep stosl"
+                     : "+D"(dst), "+c"(words)
+                     : "a"(pattern)
+                     : "cc", "memory");
+    for (size_t i = count & 3; i; --i) *dst++ = (uint8_t)value;
     return destination;
 }
 

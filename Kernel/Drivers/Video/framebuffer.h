@@ -25,6 +25,9 @@ void framebuffer_damage_regions(int32_t x1,int32_t y1,uint32_t w1,uint32_t h1,in
 uint32_t framebuffer_published_bytes(void);
 uint32_t framebuffer_blur_pixels(void);
 void framebuffer_reset_blur_pixels(void);
+uint32_t framebuffer_brightness(void);
+int framebuffer_hardware_brightness_available(void);
+int framebuffer_set_brightness(uint32_t percent);
 void framebuffer_end_frame(void);
 void framebuffer_pixel(int32_t x, int32_t y, uint32_t rgb);
 void framebuffer_blend(int32_t x,int32_t y,uint32_t rgb,uint8_t coverage);
