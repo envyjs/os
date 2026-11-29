@@ -18,9 +18,9 @@ FONT_TESTS ?= 0
 IMAGE_TESTS ?= 0
 STORAGE_TESTS ?= 0
 OPT_LEVEL ?= -Oz
-CFLAGS := --target=i686-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -mno-sse -mno-mmx -msoft-float -std=c11 -Wall -Wextra -Werror $(OPT_LEVEL) -ffunction-sections -fdata-sections
+CFLAGS := --target=i686-none-elf -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -mno-sse -mno-mmx -msoft-float -std=c11 -Wall -Wextra -Werror $(OPT_LEVEL) -ffunction-sections -fdata-sections -DENVY_NOINIT_SECTION
 HOT_CFLAGS := $(CFLAGS) -Os
-OBJECTS := $(OUT)/payload.o $(OUT)/bootlogo.o $(OUT)/splash_irq.o $(OUT)/boot.o $(OUT)/cdfs.o $(OUT)/ramfs.o $(OUT)/fs.o $(OUT)/atapi.o $(OUT)/memory.o $(OUT)/js.o $(OUT)/json.o $(OUT)/js_full.o $(OUT)/quickjs.o $(OUT)/qjs_cutils.o $(OUT)/qjs_dtoa.o $(OUT)/qjs_regexp.o $(OUT)/qjs_unicode.o $(OUT)/js_support.o $(OUT)/js_jump.o $(OUT)/browser.o $(OUT)/framebuffer.o $(OUT)/html.o $(OUT)/css.o $(OUT)/ps2.o $(OUT)/synaptics.o $(OUT)/hda.o $(OUT)/ttf.o $(OUT)/font.o $(OUT)/image.o $(OUT)/image_support.o $(OUT)/images.o $(OUT)/usb.o $(OUT)/uhci.o $(OUT)/ohci.o $(OUT)/ehci.o $(OUT)/xhci.o $(OUT)/usb_hid.o $(OUT)/usb_device.o $(OUT)/usb_msc.o
+OBJECTS := $(OUT)/payload.o $(OUT)/bootlogo.o $(OUT)/splash_irq.o $(OUT)/boot.o $(OUT)/platform.o $(OUT)/js_math.o $(OUT)/display_x86.o $(OUT)/cdfs.o $(OUT)/ramfs.o $(OUT)/fs.o $(OUT)/atapi.o $(OUT)/memory.o $(OUT)/js.o $(OUT)/json.o $(OUT)/js_full.o $(OUT)/quickjs.o $(OUT)/qjs_cutils.o $(OUT)/qjs_dtoa.o $(OUT)/qjs_regexp.o $(OUT)/qjs_unicode.o $(OUT)/js_support.o $(OUT)/js_jump.o $(OUT)/browser.o $(OUT)/framebuffer.o $(OUT)/html.o $(OUT)/css.o $(OUT)/ps2.o $(OUT)/synaptics.o $(OUT)/hda.o $(OUT)/ttf.o $(OUT)/font.o $(OUT)/image.o $(OUT)/image_support.o $(OUT)/images.o $(OUT)/usb.o $(OUT)/uhci.o $(OUT)/ohci.o $(OUT)/ehci.o $(OUT)/xhci.o $(OUT)/usb_hid.o $(OUT)/usb_device.o $(OUT)/usb_msc.o
 OBJECTS += $(OUT)/sata.o $(OUT)/fat32.o
 OBJECTS += $(OUT)/panic_font.o
 INITRD := $(OUT)/initrd.cpio
@@ -121,6 +121,15 @@ $(OUT)/storage_test.o: ../../Tests/Storage/test.c ../../Drivers/Storage/sata.h .
 $(OUT)/boot.o: boot.c bootlog.h ../../FS/CDFS/cdfs.h ../../Drivers/Storage/atapi.h ../../Drivers/Storage/sata.h ../../FS/FAT32/fat32.h ../../Drivers/USB/usb.h ../../Drivers/USB/msc.h ../../Drivers/Audio/hda.h ../../Arch/x86/io.h ../../Browser/browser.h ../../Drivers/Video/framebuffer.h | $(OUT)
 	$(CLANG) $(CFLAGS) -c $< -o $@
 
+$(OUT)/platform.o: ../../Arch/x86/platform.c ../../Arch/x86/platform.h ../../Arch/x86/io.h ../../Platform/platform.h | $(OUT)
+	$(CLANG) $(CFLAGS) -c $< -o $@
+
+$(OUT)/js_math.o: ../../Arch/x86/js_math.c ../../Runtime/JS/compat/math.h | $(OUT)
+	$(CLANG) $(CFLAGS) -c $< -o $@
+
+$(OUT)/display_x86.o: ../../Drivers/Video/display_x86.c ../../Drivers/Video/display_backend.h ../../Arch/x86/io.h | $(OUT)
+	$(CLANG) $(CFLAGS) -c $< -o $@
+
 $(OUT)/payload.o: payload.asm $(INITRD) | $(OUT)
 	$(NASM) -f elf32 -D "INITRD='$(INITRD)'" $< -o $@
 
@@ -212,7 +221,7 @@ $(OUT)/synaptics.o: ../../Drivers/Input/synaptics.c ../../Drivers/Input/synaptic
 $(OUT)/hda.o: ../../Drivers/Audio/hda.c ../../Drivers/Audio/hda.h ../../Arch/x86/io.h | $(OUT)
 	$(CLANG) $(CFLAGS) -c $< -o $@
 
-$(OUT)/framebuffer.o: ../../Drivers/Video/framebuffer.c ../../Drivers/Video/framebuffer.h | $(OUT)
+$(OUT)/framebuffer.o: ../../Drivers/Video/framebuffer.c ../../Drivers/Video/framebuffer.h ../../Drivers/Video/display_backend.h ../../Platform/platform.h | $(OUT)
 	$(CLANG) $(HOT_CFLAGS) -c $< -o $@
 
 $(OUT)/css.o: ../../Browser/css.c ../../Browser/css.h ../../Browser/font.h ../../Browser/images.h | $(OUT)
@@ -221,7 +230,7 @@ $(OUT)/css.o: ../../Browser/css.c ../../Browser/css.h ../../Browser/font.h ../..
 $(OUT)/html.o: ../../Browser/html.c ../../Browser/html.h ../../Browser/css.h ../../Browser/font.h ../../Runtime/Font/ttf.h ../../Drivers/Video/framebuffer.h | $(OUT)
 	$(CLANG) $(HOT_CFLAGS) -c $< -o $@
 
-$(OUT)/browser.o: ../../Browser/browser.c ../../Browser/browser.h ../../Browser/html.h ../../Browser/css.h ../../Runtime/JS/js.h ../../FS/CDFS/cdfs.h ../../Boot/x86/bootlog.h ../../Arch/x86/io.h ../../Drivers/Video/framebuffer.h | $(OUT)
+$(OUT)/browser.o: ../../Browser/browser.c ../../Browser/browser.h ../../Browser/html.h ../../Browser/css.h ../../Runtime/JS/js.h ../../FS/CDFS/cdfs.h ../../Boot/bootlog.h ../../Platform/platform.h ../../Drivers/Video/framebuffer.h | $(OUT)
 	$(CLANG) $(HOT_CFLAGS) -c $< -o $@
 
 $(OUT)/atapi_test.o: ../../Tests/ATAPI/test.c ../../FS/CDFS/cdfs.h ../../Drivers/Storage/atapi.h | $(OUT)

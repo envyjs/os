@@ -3,6 +3,7 @@
 #include "compat/stdio.h"
 #include "compat/math.h"
 #include "compat/time.h"
+#include "../../Platform/platform.h"
 #include <stdint.h>
 /* Reclaimable allocator for interpreter bytecode, objects, and GC scratch. */
 static _Alignas(16) uint8_t heap[8u*1024u*1024u];
@@ -40,7 +41,7 @@ void *envy_js_alloc(void *context,void *pointer,int count){
     }while(off!=start);
     return NULL;
 }
-void envy_js_abort(void){for(;;)__asm__ volatile("cli; hlt");}
+void envy_js_abort(void){for(;;){}}
 char *envy_strcpy(char *d,const char *s){char *result=d;while((*d++=*s++)){}return result;}
 char *envy_strcat(char *d,const char *s){envy_strcpy(d+strlen(d),s);return d;}
 char *envy_strrchr(const char *s,int c){const char *found=NULL;do{if(*s==c)found=s;}while(*s++);return (char *)found;}
@@ -69,38 +70,10 @@ int envy_vsnprintf(char *out,size_t size,const char *format,va_list args){
 }
 int envy_snprintf(char *out,size_t size,const char *format,...){va_list a;va_start(a,format);int n=envy_vsnprintf(out,size,format,a);va_end(a);return n;}
 int envy_sprintf(char *out,const char *format,...){va_list a;va_start(a,format);int n=envy_vsnprintf(out,0x7fffffff,format,a);va_end(a);return n;}
-int envy_fputc(int c,FILE *f){(void)f;__asm__ volatile("outb %0,$0xe9"::"a"((uint8_t)c));return c;}
+int envy_fputc(int c,FILE *f){(void)f;char text[2]={(char)c,0};platform_debug_write(text);return c;}
 int envy_fputs(const char *s,FILE *f){while(*s)envy_fputc(*s++,f);return 0;}
 int envy_printf(const char *format,...){char out[512];va_list a;va_start(a,format);int n=envy_vsnprintf(out,sizeof(out),format,a);va_end(a);envy_fputs(out,NULL);return n;}
-time_t envy_js_time(time_t *out){uint32_t lo,hi;__asm__ volatile("rdtsc":"=a"(lo),"=d"(hi));time_t t=(time_t)(lo>>20);(void)hi;if(out)*out=t;return t;}
-static double round_mode(double x,unsigned short mode){unsigned short old,changed;double r;
-    __asm__ volatile("fnstcw %0":"=m"(old));changed=(old&~0xc00u)|mode;
-    __asm__ volatile("fldcw %1; frndint; fldcw %2":"=t"(r):"m"(changed),"m"(old),"0"(x));return r;}
-double envy_floor(double x){return round_mode(x,0x400);}
-double envy_ceil(double x){return round_mode(x,0x800);}
-double envy_sqrt(double x){double r;__asm__("fsqrt":"=t"(r):"0"(x));return r;}
-double envy_sin(double x){double r;__asm__("fsin":"=t"(r):"0"(x));return r;}
-double envy_cos(double x){double r;__asm__("fcos":"=t"(r):"0"(x));return r;}
-double envy_tan(double x){return envy_sin(x)/envy_cos(x);}
-double envy_atan2(double y,double x){double r;__asm__("fpatan":"=t"(r):"0"(x),"u"(y):"st(1)");return r;}
-double envy_atan(double x){return envy_atan2(x,1);}
-double envy_asin(double x){return envy_atan2(x,envy_sqrt(1-x*x));}
-double envy_acos(double x){return envy_atan2(envy_sqrt(1-x*x),x);}
-double envy_fmod(double x,double y){double r;unsigned short status;
-    __asm__ volatile("1: fprem; fnstsw %%ax; testw $0x400,%%ax; jnz 1b":"=t"(r),"=a"(status):"0"(x),"u"(y));return r;}
-static double log2_value(double x){double r;__asm__("fyl2x":"=t"(r):"0"(x),"u"(1.0):"st(1)");return r;}
-double envy_log(double x){return log2_value(x)*0.69314718055994530942;}
-static double exp2_value(double x){if(isnan(x))return x;if(x>1024)return INFINITY;if(x<-1075)return 0;
-    double whole=envy_floor(x),fraction=x-whole,r;
-    __asm__("f2xm1; fld1; faddp":"=t"(r):"0"(fraction));
-    __asm__("fscale":"=t"(r):"0"(r),"u"(whole));return r;}
-double envy_exp(double x){return exp2_value(x*1.4426950408889634074);}
-double envy_pow(double x,double y){
-    if(y==0)return 1;if(isnan(y)||isnan(x))return NAN;
-    if(x==0)return y<0?INFINITY:0;
-    if(x<0){if(!isfinite(y)||envy_floor(y)!=y)return NAN;double n=exp2_value(log2_value(-x)*y);return envy_fmod(y,2)!=0?-n:n;}
-    return exp2_value(log2_value(x)*y);
-}
+time_t envy_js_time(time_t *out){extern int64_t envy_js_now_ms(void);time_t t=(time_t)(envy_js_now_ms()/1000);if(out)*out=t;return t;}
 
 int envy_fprintf(FILE *f,const char *format,...){char out[512];va_list args;va_start(args,format);int n=envy_vsnprintf(out,sizeof(out),format,args);va_end(args);envy_fputs(out,f);return n;}
 #include "compat/sys/time.h"

@@ -6,7 +6,7 @@
 #define isnan(x) __builtin_isnan(x)
 #define isinf(x) __builtin_isinf(x)
 #define isfinite(x) __builtin_isfinite(x)
-static inline int signbit(double x){union {double d;uint32_t n[2];}v={.d=x};return v.n[1]>>31;}
+static inline int signbit(double x){union {double d;uint64_t n;}v={.d=x};return (int)(v.n>>63);}
 static inline double fabs(double x){return __builtin_fabs(x);}
 double envy_floor(double),envy_ceil(double),envy_sqrt(double),envy_sin(double),envy_cos(double),envy_tan(double);
 double envy_atan2(double,double),envy_atan(double),envy_asin(double),envy_acos(double);
@@ -27,7 +27,7 @@ double envy_log(double),envy_exp(double),envy_pow(double,double),envy_fmod(doubl
 #define fmod envy_fmod
 static inline double trunc(double x){return x<0?ceil(x):floor(x);}
 static inline double round(double x){return x<0?ceil(x-0.5):floor(x+0.5);}
-static inline long lrint(double x){long result;__asm__("fistpl %0":"=m"(result):"t"(x):"st");return result;}
+static inline long lrint(double x){return (long)round(x);}
 static inline double cosh(double x){return (exp(x)+exp(-x))/2;}
 static inline double sinh(double x){return (exp(x)-exp(-x))/2;}
 static inline double tanh(double x){if(x>20)return 1;if(x< -20)return -1;double e=exp(2*x);return (e-1)/(e+1);}

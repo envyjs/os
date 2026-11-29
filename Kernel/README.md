@@ -76,6 +76,21 @@ exists. Network fetch, asynchronous Promises and full DOM event phases are absen
 All native kernel and bootloader sources live in `Kernel/`. Build utilities
 live in `Tools/`; generated files live in `Build/`.
 
+## ARM64 QEMU port
+
+The separate ARM64 port lives in `Kernel/Boot/arm64/` and uses UEFI on QEMU's
+`virt` machine. It shares the browser, filesystem, HTML/CSS renderer, and
+framebuffer UI with x86; architecture-specific clocks, firmware entry, and
+display setup live in `Kernel/Arch/arm64/` and `Kernel/Drivers/Video/display_arm64.c`.
+With Clang, LLD, mtools, AAVMF firmware, and `qemu-system-aarch64` installed,
+run `make arm64` to build the EFI application and ESP image, then
+`make run-arm64` to boot it. Override `QEMU_ARM64`, `AAVMF_CODE`, or
+`QEMU_FLAGS` to select local tools or add options. The ARM64 path initializes
+the GOP framebuffer, displays the splash, and starts the internal browser.
+The QEMU target attaches a USB keyboard and mouse; firmware input is polled
+while browser scripts load, and queued events are delivered when the page is
+ready. Some browser scripts still report unsupported web APIs on ARM64.
+
 Page text uses the bundled Adwaita Sans, ReadexPro, and Ubuntu Mono TrueType
 fonts. Local `@font-face` URLs resolve relative to their stylesheet;
 `font-family` lists and inheritance select the font. Unicode character maps,

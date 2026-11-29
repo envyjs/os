@@ -4,8 +4,11 @@ SHELL := cmd.exe
 endif
 .DEFAULT_GOAL := all
 
-.PHONY: all boot
+.PHONY: all boot arm64
 all: boot
 
 boot:
 	$(MAKE) -C Boot/x86 all
+
+arm64:
+	$(MAKE) -C Boot/arm64 all

@@ -1,11 +1,6 @@
 #ifndef ENVY_PS2_H
 #define ENVY_PS2_H
-#include <stdint.h>
-enum { INPUT_KEY=1, INPUT_POINTER, INPUT_SHIFT=1, INPUT_CONTROL=2, INPUT_ALT=4, INPUT_CAPS=8, INPUT_SUPER=16 };
-typedef struct {
-    uint32_t type;uint16_t key;uint8_t scancode,character,modifiers,pressed,repeat,buttons;
-    int32_t x,y,dx,dy,wheel;
-} input_event;
+#include "input.h"
 void input_reset(uint32_t width,uint32_t height);
 int input_init(uint32_t width,uint32_t height);
 int input_synaptics_active(void);

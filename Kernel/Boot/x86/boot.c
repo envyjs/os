@@ -10,6 +10,7 @@
 #include "../../Drivers/USB/usb.h"
 #include "../../Drivers/Audio/hda.h"
 #include "bootlog.h"
+#include "../../Arch/x86/platform.h"
 #include "../../FS/FAT32/fat32.h"
 #define VTOY_MAX_REGIONS 2048u
 typedef struct { uint32_t count, image_start; uint64_t disk_start; } __attribute__((packed)) ventoy_region;
@@ -338,7 +339,7 @@ static void boot_splash_timer_start(void){
     out8(0x20,0x11);out8(0xa0,0x11);out8(0x21,0x20);out8(0xa1,0x28);
     out8(0x21,0x04);out8(0xa1,0x02);out8(0x21,0x01);out8(0xa1,0x01);
     out8(0x43,0x34);out8(0x40,0xae);out8(0x40,0x4d);
-    browser_set_pit_reload(19886);framebuffer_boot_splash_irq_mode(1);out8(0xa1,0xff);out8(0x21,0xfc);
+    platform_clock_set_pit_reload(19886);framebuffer_boot_splash_irq_mode(1);out8(0xa1,0xff);out8(0x21,0xfc);
     __asm__ volatile("sti":: :"memory");
 }
 void boot_main(void) {

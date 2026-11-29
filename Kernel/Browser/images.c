@@ -1,11 +1,12 @@
 #include "images.h"
 #include "../FS/fs.h"
 #include "../Drivers/Video/framebuffer.h"
-static fs *filesystem;static uint8_t source_bytes[8u*1024u*1024u] __attribute__((section(".bss.noinit")));
+#include "../Platform/sections.h"
+static fs *filesystem;static uint8_t source_bytes[8u*1024u*1024u] ENVY_NOINIT;
 #define IMAGE_CACHE_BYTES (16u*1024u*1024u)
 #define IMAGE_CACHE_ENTRIES 32
 typedef struct {char path[256];image_surface image;uint32_t width,height,offset,bytes,stamp;int vector,active;} cache_entry;
-static cache_entry cache[IMAGE_CACHE_ENTRIES];static uint8_t cache_pixels[IMAGE_CACHE_BYTES] __attribute__((section(".bss.noinit")));static uint32_t cache_stamp,decode_count;
+static cache_entry cache[IMAGE_CACHE_ENTRIES];static uint8_t cache_pixels[IMAGE_CACHE_BYTES] ENVY_NOINIT;static uint32_t cache_stamp,decode_count;
 static char lower(char c){return c>='A'&&c<='Z'?(char)(c+32):c;}
 static int same(const char *a,const char *b){while(*a&&*a==*b){a++;b++;}return *a==*b;}
 int images_resolve(const char *source,const char *base,char path[256]){

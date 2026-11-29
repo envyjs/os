@@ -17,7 +17,16 @@ uint64_t __lshrdi3(uint64_t n,int count){
     if(shift>=32){v.words[0]=v.words[1]>>(shift-32);v.words[1]=0;}
     else if(shift){v.words[0]=(v.words[0]>>shift)|(v.words[1]<<(32-shift));v.words[1]>>=shift;}return v.n;
 }
-/* Compiler runtime for overflow-safe CSS fixed-point arithmetic on i686. */
+#if defined(__aarch64__)
+typedef unsigned __int128 envy_uint128;
+envy_uint128 __udivti3(envy_uint128 n,envy_uint128 d){
+    if(!d)return 0;envy_uint128 q=0,r=0;
+    for(int bit=127;bit>=0;bit--){envy_uint128 high=r>>127;r=(r<<1)|((n>>(unsigned)bit)&1);if(high||r>=d){r-=d;q|=(envy_uint128)1<<(unsigned)bit;}}
+    return q;
+}
+envy_uint128 __umodti3(envy_uint128 n,envy_uint128 d){return d?n-__udivti3(n,d)*d:0;}
+#endif
+/* Compiler runtime for overflow-safe fixed-point arithmetic. */
 int64_t __divdi3(int64_t numerator,int64_t denominator) {
     if(!denominator)return 0;
     int negative=(numerator<0)!=(denominator<0);
@@ -37,24 +46,12 @@ void *memmove(void *destination,const void *source,size_t count) {
 void *memcpy(void *destination, const void *source, size_t count) {
     unsigned char *dst = destination;
     const unsigned char *src = source;
-    size_t words = count >> 2;
-    __asm__ volatile("cld; rep movsl"
-                     : "+D"(dst), "+S"(src), "+c"(words)
-                     :
-                     : "cc", "memory");
-    for (size_t i = count & 3; i; --i) *dst++ = *src++;
+    for(size_t i=0;i<count;i++)dst[i]=src[i];
     return destination;
 }
 void *memset(void *destination, int value, size_t count) {
     unsigned char *dst = destination;
-    uint32_t byte = (uint8_t)value;
-    uint32_t pattern = byte * 0x01010101u;
-    size_t words = count >> 2;
-    __asm__ volatile("cld; rep stosl"
-                     : "+D"(dst), "+c"(words)
-                     : "a"(pattern)
-                     : "cc", "memory");
-    for (size_t i = count & 3; i; --i) *dst++ = (uint8_t)value;
+    for(size_t i=0;i<count;i++)dst[i]=(uint8_t)value;
     return destination;
 }
 

@@ -1,33 +1,33 @@
 #include "framebuffer.h"
-#include "../../Arch/x86/io.h"
+#include "display_backend.h"
+#include "../../Platform/platform.h"
+#include "../../Platform/sections.h"
 #include "../../Runtime/Image/image.h"
 #include <stddef.h>
 extern void *memset(void *destination, int value, size_t count);
 static framebuffer screen;
 extern const uint8_t bootlogo_start[],bootlogo_end[];
+extern const uint8_t panic_font_start[],panic_font_end[];
 static image_surface boot_logo;
 static uint32_t splash_step;
 static int splash_active,splash_deferred_scene;
 static int32_t splash_previous_left,splash_previous_right,splash_bar_y;
-static uint16_t splash_pit_last;static uint32_t splash_pit_accum;static int splash_irq_enabled;
+static uint64_t splash_last_ms,splash_elapsed_ms;static int splash_irq_enabled;
 static const uint16_t splash_positions[48]={0,0,0,1,3,5,9,14,20,27,35,45,57,69,83,98,115,132,150,169,188,209,229,250,270,291,311,332,351,370,388,405,422,437,451,463,475,485,493,500,506,511,515,517,519,520,520,520};
-static uint16_t splash_pit_counter(void){out8(0x43,0);uint16_t low=in8(0x40);return low|(uint16_t)in8(0x40)<<8;}
 static int32_t clip_left,clip_top,clip_right=2147483647,clip_bottom=2147483647;
 static uint8_t paint_opacity=255;
 void framebuffer_paint_region(int32_t x,int32_t y,uint32_t width,uint32_t height,uint8_t opacity){
     clip_left=x;clip_top=y;clip_right=x+(int32_t)width;clip_bottom=y+(int32_t)height;paint_opacity=opacity;
 }
 void framebuffer_paint_reset(void){clip_left=clip_top=0;clip_right=2147483647;clip_bottom=2147483647;paint_opacity=255;}
-static uint8_t frame_pixels[16u*1024u*1024u] __attribute__((section(".bss.noinit")));static volatile uint8_t *front_pixels;static int composing,frame_pixels_initialized;
+static uint8_t frame_pixels[16u*1024u*1024u] ENVY_NOINIT;static volatile uint8_t *front_pixels;static int composing,frame_pixels_initialized;
 static int rgb32;
-static uint32_t display_brightness=100,software_brightness=100,backlight_max;
-static volatile uint32_t *gpu_mmio;static uint32_t backlight_register;static int backlight_available,backlight_inverted;
+static uint32_t display_brightness=100,software_brightness=100;
 static uint32_t published_bytes;
 static uint32_t blur_pixels;
 static int damage_enabled,damage_count;static int32_t damage_left[2],damage_top[2],damage_right[2],damage_bottom[2];
 static void copy_bytes(volatile uint8_t *destination,const volatile uint8_t *source,uint32_t count){
-    uint32_t words=count/4;__asm__ volatile("cld; rep movsl":"+D"(destination),"+S"(source),"+c"(words)::"memory");
-    for(uint32_t i=0;i<(count&3);i++)destination[i]=source[i];
+    for(uint32_t i=0;i<count;i++)destination[i]=source[i];
 }
 static void copy_region(volatile uint8_t *to,const volatile uint8_t *from,int32_t left,int32_t top,int32_t right,int32_t bottom){
     if(left<0)left=0;if(top<0)top=0;if(right>(int32_t)screen.width)right=(int32_t)screen.width;if(bottom>(int32_t)screen.height)bottom=(int32_t)screen.height;
@@ -41,36 +41,6 @@ static uint32_t native_color(uint32_t rgb){
     return (((rgb>>16)&255)>>(8-screen.red_bits))<<screen.red_shift |
         (((rgb>>8)&255)>>(8-screen.green_bits))<<screen.green_shift |
         ((rgb&255)>>(8-screen.blue_bits))<<screen.blue_shift;
-}
-static uint32_t pci_config_read(uint32_t address,uint8_t offset){out32(0xcf8,address|(offset&0xfcu));return in32(0xcfc);}
-static void backlight_detect(void){
-    /* Support the T480's Kaby Lake-R UHD 620 only. Never initialize PWM or
-       change its polarity/clocking; use the firmware's already-active output. */
-    for(uint32_t device=0;device<32;device++){
-        uint32_t address=0x80000000u|(device<<11),identity=pci_config_read(address,0);
-        if((identity&0xffffu)!=0x8086u)continue;uint16_t id=(uint16_t)(identity>>16);
-        uint32_t class_code=pci_config_read(address,8)>>8;
-        if((id!=0x5916u&&id!=0x5917u&&id!=0x3ea0u)||(class_code&0xffff00u)!=0x030000u)continue;
-        uint32_t command=pci_config_read(address,4),bar=pci_config_read(address,0x10);
-        uint32_t bar_type=(bar>>1)&3u;if(!(command&2u)||(bar&1u)||(bar_type!=0u&&bar_type!=2u))continue;
-        if(((bar>>1)&3u)==2u&&pci_config_read(address,0x14))continue;
-        uint32_t base=bar&~15u;if(base<0x10000000u||base>0xf0000000u)continue;
-        volatile uint32_t *mmio=(volatile uint32_t *)(uintptr_t)base;
-        uint32_t cpu_enable=mmio[0x48250u/4u],cpu_ctl=mmio[0x48254u/4u];
-        uint32_t pch_enable=mmio[0xc8250u/4u],pch_ctl=mmio[0xc8254u/4u];
-        /* Kaby Lake-R is paired with a PCH PWM on common T480 panels. A CPU
-           PWM can also be left enabled by firmware, but may not drive the
-           internal panel. Prefer the PCH output when both are active. */
-        uint32_t max=pch_ctl>>16,duty=pch_ctl&0xffffu,reg=0xc8254u/4u;int inverted=!!(pch_enable&(1u<<29));
-        if(!(pch_enable&0x80000000u)||!max||max>65535u||duty>max){
-            max=cpu_ctl>>16;duty=cpu_ctl&0xffffu;reg=0x48254u/4u;inverted=!!(cpu_enable&(1u<<28));
-            if(!(cpu_enable&0x80000000u)||!max||max>65535u||duty>max)continue;
-        }
-        gpu_mmio=mmio;backlight_register=reg;backlight_max=max;backlight_available=1;
-        backlight_inverted=inverted;if(inverted)duty=max-duty;
-        display_brightness=(duty*100u+max/2)/max;if(display_brightness<10)display_brightness=10;if(display_brightness>100)display_brightness=100;
-        software_brightness=100;return;
-    }
 }
 static uint32_t console_x, console_y;
 static int32_t pointer_x,pointer_y;static int pointer_visible,pointer_enabled;
@@ -88,62 +58,19 @@ static uint8_t pointer_saved[POINTER_WIDTH*POINTER_HEIGHT*4];
 static void copy_pointer_region(volatile uint8_t *to,const volatile uint8_t *from){
     if(!pointer_enabled)return;copy_region(to,from,pointer_x,pointer_y,pointer_x+POINTER_WIDTH,pointer_y+POINTER_HEIGHT);
 }
-static uint16_t read16(const uint8_t *p) { return p[0] | (uint16_t)p[1]<<8; }
-static uint32_t read32(const uint8_t *p) { return p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24; }
-enum { VBE_DISPI_INDEX=0x1ce,VBE_DISPI_DATA=0x1cf,VBE_ID=0,VBE_XRES=1,VBE_YRES=2,VBE_BPP=3,VBE_ENABLE=4,VBE_VIRT_WIDTH=6,VBE_VIDEO_MEMORY=10 };
-static int vbe_dispi;
-static uint16_t vbe_read(uint16_t index){out16(VBE_DISPI_INDEX,index);return in16(VBE_DISPI_DATA);}
-static void vbe_write(uint16_t index,uint16_t value){out16(VBE_DISPI_INDEX,index);out16(VBE_DISPI_DATA,value);}
-static uint32_t boot_mode_count(void){uint32_t count=read16((const uint8_t *)0x54f0);return count>128?128:count;}
-static int boot_mode_get(uint32_t index,uint32_t *width,uint32_t *height){
-    if(index>=boot_mode_count()||!width||!height)return 0;const uint8_t *mode=(const uint8_t *)(0x5500+index*4);*width=read16(mode);*height=read16(mode+2);return *width&&*height;
-}
-static const uint16_t standard_modes[][2]={{640,480},{800,600},{1024,768},{1280,720},{1280,800},{1280,1024},{1366,768},{1440,900},{1600,900},{1600,1200},{1920,1080}};
-static int boot_mode_contains(uint32_t width,uint32_t height){for(uint32_t i=0;i<boot_mode_count();i++){uint32_t w,h;if(boot_mode_get(i,&w,&h)&&w==width&&h==height)return 1;}return 0;}
-static int mode_fits(uint32_t width,uint32_t height){
-    if(!width||!height||width>4096||height>2048||!screen.bytes_per_pixel)return 0;
-    uint32_t pitch=width*screen.bytes_per_pixel;
-    if(pitch>16384||height>sizeof(frame_pixels)/pitch)return 0;
-    if(vbe_dispi){uint32_t memory=(uint32_t)vbe_read(VBE_VIDEO_MEMORY)*65536u;
-        if(memory&&(uint64_t)pitch*height>memory)return 0;}
-    return 1;
-}
-static int resolution_at(uint32_t wanted,uint32_t *width,uint32_t *height){
-    if(!width||!height||!screen.pixels)return 0;if(!vbe_dispi){if(wanted)return 0;*width=screen.width;*height=screen.height;return 1;}
-    uint32_t index=0;for(uint32_t i=0;i<boot_mode_count();i++){uint32_t w,h;if(!boot_mode_get(i,&w,&h)||!mode_fits(w,h))continue;if(index++==wanted){*width=w;*height=h;return 1;}}
-    for(uint32_t i=0;i<sizeof(standard_modes)/sizeof(standard_modes[0]);i++){uint32_t w=standard_modes[i][0],h=standard_modes[i][1];if(boot_mode_contains(w,h)||!mode_fits(w,h))continue;if(index++==wanted){*width=w;*height=h;return 1;}}
-    int current_found=boot_mode_contains(screen.width,screen.height);for(uint32_t i=0;i<sizeof(standard_modes)/sizeof(standard_modes[0]);i++)if(standard_modes[i][0]==screen.width&&standard_modes[i][1]==screen.height)current_found=1;
-    if(!current_found&&index==wanted){*width=screen.width;*height=screen.height;return 1;}return 0;
-}
 int framebuffer_init(void) {
     screen.pixels=0;front_pixels=0;composing=0;damage_enabled=0;frame_pixels_initialized=0;
     framebuffer_paint_reset();
-    if(*(volatile uint32_t *)0x5400!=0x31454256) return 0;
-    const uint8_t *info=(const uint8_t *)0x5200;
-    uint32_t width=read16(info+18), height=read16(info+20), pitch=read16(info+16), address=read32(info+40);
-    uint32_t bytes=info[25]/8;
-    if((read16(info)&0x91)!=0x91 || info[27]!=6 || !address || !width || !height ||
-        width>4096 || height>2048 || (info[25]!=24&&info[25]!=32) ||
-        pitch<width*bytes || pitch>16384 || height>0x1000000u/pitch || address>0xffffffffu-height*pitch) return 0;
-    uint32_t masks=31;
-    if(read16((const uint8_t *)0x5004)>=0x0300) {
-        pitch=read16(info+50); masks=54;
-        if(pitch<width*bytes||pitch>16384||height>0x1000000u/pitch||address>0xffffffffu-height*pitch) return 0;
-    }
-    if(height>sizeof(frame_pixels)/pitch||!info[masks]||info[masks]>8||!info[masks+2]||info[masks+2]>8||!info[masks+4]||info[masks+4]>8 ||
-        info[masks]+info[masks+1]>info[25]||info[masks+2]+info[masks+3]>info[25]||info[masks+4]+info[masks+5]>info[25]) return 0;
-    screen=(framebuffer){(volatile uint8_t *)address,width,height,pitch,bytes,
-        info[masks],info[masks+1],info[masks+2],info[masks+3],info[masks+4],info[masks+5]};
-    backlight_detect();
-    vbe_dispi=vbe_read(VBE_ID)>=0xb0c0;
-    rgb32=bytes==4&&screen.red_bits==8&&screen.red_shift==16&&screen.green_bits==8&&screen.green_shift==8&&screen.blue_bits==8&&screen.blue_shift==0;
+    if(!display_backend_init(&screen))return 0;
+    display_brightness=display_backend_brightness();software_brightness=100;
+    rgb32=screen.bytes_per_pixel==4&&screen.red_bits==8&&screen.red_shift==16&&screen.green_bits==8&&screen.green_shift==8&&screen.blue_bits==8&&screen.blue_shift==0;
     console_x=console_y=8;
-    framebuffer_rect(0,0,width,height,0x000000); return 1;
+    framebuffer_rect(0,0,screen.width,screen.height,0x000000); return 1;
 }
 void framebuffer_boot_splash_start(void){
     if(!screen.pixels)return;
     const framebuffer *fb=framebuffer_get();if(!fb)return;
-    splash_active=1;splash_deferred_scene=0;splash_step=0;splash_pit_accum=0;splash_pit_last=splash_pit_counter();splash_previous_left=splash_previous_right=0;framebuffer_rect(0,0,fb->width,fb->height,0x000000);
+    splash_active=1;splash_deferred_scene=0;splash_step=0;splash_elapsed_ms=0;splash_last_ms=platform_uptime_ms();splash_previous_left=splash_previous_right=0;framebuffer_rect(0,0,fb->width,fb->height,0x000000);
     uint32_t bytes=(uint32_t)(bootlogo_end-bootlogo_start);
     if(!image_decode(bootlogo_start,bytes,0,0,&boot_logo)){boot_logo=(image_surface){0};return;}
     uint32_t width=boot_logo.width,height=boot_logo.height;
@@ -171,9 +98,9 @@ static void splash_draw_frame(void){
 }
 int framebuffer_boot_splash_update(void){
     if(!splash_active)return 0;if(splash_irq_enabled)return 1;const framebuffer *fb=framebuffer_get();if(!fb)return 0;
-    uint16_t now=splash_pit_counter();splash_pit_accum+=(uint16_t)(splash_pit_last-now);splash_pit_last=now;
-    if(splash_pit_accum<19886u)return 1;
-    splash_step=(splash_step+(splash_pit_accum/19886u)*3u)%144u;splash_pit_accum%=19886u;splash_draw_frame();return 1;
+    uint64_t now=platform_uptime_ms();if(now>=splash_last_ms)splash_elapsed_ms+=now-splash_last_ms;splash_last_ms=now;
+    if(splash_elapsed_ms<16u)return 1;
+    splash_step=(splash_step+(uint32_t)(splash_elapsed_ms/16u)*3u)%144u;splash_elapsed_ms%=16u;splash_draw_frame();return 1;
 }
 int framebuffer_boot_splash_active(void){return splash_active;}
 void framebuffer_boot_splash_irq_mode(int enabled){splash_irq_enabled=enabled!=0;}
@@ -184,21 +111,15 @@ void framebuffer_boot_splash_stop(void){
 }
 const framebuffer *framebuffer_get(void) { return screen.pixels?&screen:0; }
 uint32_t framebuffer_resolution_count(void){
-    uint32_t count=0,width,height;while(resolution_at(count,&width,&height))count++;return count;
+    return screen.pixels?display_backend_resolution_count():0;
 }
 int framebuffer_resolution_get(uint32_t index,uint32_t *width,uint32_t *height){
-    return index<framebuffer_resolution_count()&&resolution_at(index,width,height);
+    return screen.pixels&&index<framebuffer_resolution_count()&&display_backend_resolution_get(index,width,height);
 }
 int framebuffer_set_resolution(uint32_t width,uint32_t height){
-    if(!screen.pixels||!vbe_dispi||!mode_fits(width,height))return width==screen.width&&height==screen.height;
+    if(!screen.pixels)return 0;
     if(width==screen.width&&height==screen.height)return 1;
-    vbe_write(VBE_ENABLE,0);vbe_write(VBE_XRES,(uint16_t)width);vbe_write(VBE_YRES,(uint16_t)height);
-    vbe_write(VBE_BPP,(uint16_t)(screen.bytes_per_pixel*8));vbe_write(VBE_VIRT_WIDTH,(uint16_t)width);vbe_write(VBE_ENABLE,0x41);
-    if(vbe_read(VBE_XRES)!=width||vbe_read(VBE_YRES)!=height){
-        vbe_write(VBE_ENABLE,0);vbe_write(VBE_XRES,(uint16_t)screen.width);vbe_write(VBE_YRES,(uint16_t)screen.height);
-        vbe_write(VBE_BPP,(uint16_t)(screen.bytes_per_pixel*8));vbe_write(VBE_VIRT_WIDTH,(uint16_t)screen.width);vbe_write(VBE_ENABLE,0x41);return 0;
-    }
-    screen.width=width;screen.height=height;screen.pitch=width*screen.bytes_per_pixel;
+    if(!display_backend_set_resolution(&screen,width,height))return 0;
     composing=0;front_pixels=screen.pixels;damage_enabled=0;damage_count=0;published_bytes=0;framebuffer_paint_reset();
     framebuffer_rect(0,0,width,height,0x000000);return 1;
 }
@@ -230,15 +151,10 @@ void framebuffer_damage_regions(int32_t x1,int32_t y1,uint32_t w1,uint32_t h1,in
 }
 uint32_t framebuffer_published_bytes(void){return published_bytes;}
 uint32_t framebuffer_brightness(void){return display_brightness;}
-int framebuffer_hardware_brightness_available(void){return backlight_available;}
+int framebuffer_hardware_brightness_available(void){return display_backend_hardware_brightness_available();}
 int framebuffer_set_brightness(uint32_t percent){
     if(percent<10||percent>100)return 0;display_brightness=percent;
-    if(backlight_available){uint32_t value=gpu_mmio[backlight_register];uint32_t duty=(backlight_max*percent+50)/100;
-        if(backlight_inverted)duty=backlight_max-duty;
-        gpu_mmio[backlight_register]=(value&0xffff0000u)|duty;
-        uint32_t readback=gpu_mmio[backlight_register]&0xffffu;
-        if(readback==duty){software_brightness=100;return 1;}
-        backlight_available=0;}
+    if(display_backend_set_brightness(percent)){software_brightness=100;return 1;}
     software_brightness=percent;return 1;
 }
 uint32_t framebuffer_blur_pixels(void){return blur_pixels;}
@@ -364,7 +280,7 @@ void framebuffer_rect(int32_t x,int32_t y,uint32_t width,uint32_t height,uint32_
     if(height>(uint32_t)(clip_bottom-y))height=(uint32_t)(clip_bottom-y);
     if(paint_opacity==255){uint32_t value=native_color(rgb);
         for(uint32_t row=0;row<height;row++){volatile uint8_t *pixel=screen.pixels+((uint32_t)y+row)*screen.pitch+(uint32_t)x*screen.bytes_per_pixel;
-            if(screen.bytes_per_pixel==4){uint32_t count=width;__asm__ volatile("cld; rep stosl":"+D"(pixel),"+c"(count):"a"(value):"memory");}
+            if(screen.bytes_per_pixel==4){volatile uint32_t *word=(volatile uint32_t *)pixel;for(uint32_t col=0;col<width;col++)word[col]=value;}
             else for(uint32_t col=0;col<width;col++){pixel[0]=(uint8_t)value;pixel[1]=(uint8_t)(value>>8);pixel[2]=(uint8_t)(value>>16);pixel+=3;}}
         return;}
     for(uint32_t row=0;row<height;row++) for(uint32_t col=0;col<width;col++)
@@ -432,31 +348,43 @@ void framebuffer_backdrop(int32_t x,int32_t y,uint32_t width,uint32_t height,uin
         }
     }
 }
-static void glyph(int32_t x,int32_t y,uint8_t character,uint32_t rgb) {
-    const uint8_t *font=(const uint8_t *)0x6000+character*16;
-    for(int32_t row=0;row<16;row++) for(int32_t col=0;col<8;col++)
-        if(font[row]&(0x80>>col)) framebuffer_pixel(x+col,y+row,rgb);
+static uint32_t draw_text_glyph(int32_t x,int32_t y,uint8_t character,uint32_t rgb,uint32_t height,uint32_t max_width){
+    if(character<32||character>126)character='?';
+    if((uint32_t)(panic_font_end-panic_font_start)<8||panic_font_start[0]!='R'||panic_font_start[1]!='P'||panic_font_start[2]!='F'||panic_font_start[3]!='1')return max_width;
+    uint32_t base=panic_font_start[6]|(uint32_t)panic_font_start[7]<<8;if(!base)return max_width;
+    const uint8_t *g=panic_font_start+8u+(uint32_t)(character-32u)*9u;uint32_t advance=((uint32_t)g[0]*height+base/2)/base;
+    int32_t left=(int8_t)g[1],top=(int8_t)g[2];
+    uint32_t width=((uint32_t)g[3]*height+base/2)/base,rows=((uint32_t)g[4]*height+base/2)/base;
+    if(width>max_width)width=max_width;uint32_t offset=(uint32_t)g[5]|(uint32_t)g[6]<<8|(uint32_t)g[7]<<16|(uint32_t)g[8]<<24;
+    int32_t draw_x=x+(int32_t)((left*(int32_t)height)/((int32_t)base));
+    int32_t draw_y=y+(int32_t)(((int32_t)base+top)*(int32_t)height/(int32_t)base);
+    uint32_t total=(uint32_t)(panic_font_end-panic_font_start);
+    for(uint32_t py=0;py<rows;py++)for(uint32_t px=0;px<width;px++){
+        uint32_t source_x=px*base/height,source_y=py*base/height,source=source_y*g[3]+source_x,index=offset+source/2;
+        if(index>=total)continue;uint8_t byte=panic_font_start[index],coverage=(uint8_t)(((byte>>(4u-(source%2u)*4u))&15u)*17u);
+        if(coverage)framebuffer_blend(draw_x+(int32_t)px,draw_y+(int32_t)py,rgb,coverage);
+    }
+    return advance?advance:max_width;
+}
+static uint32_t glyph(int32_t x,int32_t y,uint8_t character,uint32_t rgb,uint32_t max_width) {
+    return draw_text_glyph(x,y,character,rgb,16,max_width);
 }
 void framebuffer_text(int32_t x,int32_t y,const char *text,uint32_t rgb) {
     int32_t start=x;
     for(uint32_t i=0;text[i] && i<4096;i++) {
         if(text[i]=='\n') { y+=18; x=start; }
-        else if(text[i]!='\r') { glyph(x,y,(uint8_t)text[i],rgb); x+=8; }
+        else if(text[i]!='\r') { x+=(int32_t)glyph(x,y,(uint8_t)text[i],rgb,24); }
     }
 }
 void framebuffer_text_size(int32_t x,int32_t y,const char *text,uint32_t rgb,uint32_t height) {
-    if(!height||height>256)return;uint32_t width=(height+1)/2;
-    for(uint32_t i=0;text[i]&&i<4096;i++,x+=(int32_t)width) {
-        const uint8_t *font=(const uint8_t *)0x6000+(uint8_t)text[i]*16;
-        for(uint32_t row=0;row<height;row++)for(uint32_t col=0;col<width;col++)
-            if(font[row*16/height]&(0x80>>(col*8/width)))framebuffer_pixel(x+(int32_t)col,y+(int32_t)row,rgb);
-    }
+    if(!height||height>256)return;uint32_t width=height*2;
+    for(uint32_t i=0;text[i]&&i<4096;i++)x+=(int32_t)draw_text_glyph(x,y,(uint8_t)text[i],rgb,height,width);
 }
 void framebuffer_console_write(const char *text) {
     if(!screen.pixels) return;
     for(;*text;text++) {
-        if(*text=='\n'||console_x+8>screen.width) { console_x=8; console_y+=18; if(*text=='\n') continue; }
+        if(*text=='\n'||console_x+24>screen.width) { console_x=8; console_y+=20; if(*text=='\n') continue; }
         if(console_y+16>screen.height) { framebuffer_rect(0,0,screen.width,screen.height,0x101820); console_x=console_y=8; }
-        if(*text!='\r') { glyph((int32_t)console_x,(int32_t)console_y,(uint8_t)*text,0xe8edf2); console_x+=8; }
+        if(*text!='\r') console_x+=glyph((int32_t)console_x,(int32_t)console_y,(uint8_t)*text,0xe8edf2,24);
     }
 }

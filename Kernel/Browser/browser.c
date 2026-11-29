@@ -2,9 +2,9 @@
 #include "../FS/fs.h"
 #include "../Runtime/JS/js.h"
 #include "../Runtime/JS/full.h"
-#include "../Arch/x86/io.h"
+#include "../Platform/platform.h"
 #include "../Drivers/Video/framebuffer.h"
-#include "../Boot/x86/bootlog.h"
+#include "../Boot/bootlog.h"
 #include "html.h"
 #include "css.h"
 #include "font.h"
@@ -21,19 +21,13 @@ typedef struct {
     struct {char path[256];fs_node node;char *source;uint32_t length;int status;} files[256];
     uint32_t file_count,source_reads,source_cache_hits;
     uint32_t body, head,document,window,event,focused; uint32_t script_failures;
-    int64_t clock_ms;uint32_t clock_remainder;uint16_t clock_counter;
+    int64_t clock_ms;uint64_t last_uptime_ms,last_timer_ms;int clock_started;
     event_listener *listeners;uint32_t listener_capacity;
     struct {js_value callback;int64_t interval,due;int active,repeat;} timers[32];
     struct {char mime[96],app[192];} default_apps[32];uint32_t default_app_count;
-    uint32_t seconds,pit_cycles;uint16_t last_pit;uint8_t last_second;
 } browser;
 static int dispatch_event(browser *b,const char *type,const input_event *input);
 static browser page;
-static uint32_t browser_pit_reload=65536u;
-void browser_set_pit_reload(uint16_t reload){browser_pit_reload=reload?reload:65536u;}
-static uint32_t browser_pit_delta(uint16_t previous,uint16_t current){
-    return previous>=current?(uint32_t)(previous-current):(uint32_t)previous+browser_pit_reload-current;
-}
 static char errors[4096];
 static uint32_t error_used;
 static int recording_error, console_open;
@@ -124,7 +118,7 @@ int browser_key(uint8_t code) {
 static void trace(const char *text) {
     if(recording_error) for(const char *p=text;*p;p++) remember(*p);
     if(!framebuffer_get()) {page.fallback_write(text);return;}
-    while(*text) out8(0xe9,(uint8_t)*text++);
+    platform_debug_write(text);
 }
 enum { CREATE=1, APPEND, INSERT, LOG, CONSOLE_ERROR, FETCH, GET_BY_ID,
        DATE, SET_INTERVAL, CLEAR_TIMER, SET_TIMEOUT, QUERY_SELECTOR, MEDIA_PLAY, MEDIA_PAUSE, PREVENT_DEFAULT, TEST_NOOP, DATE_NOW, FOCUS, QUERY_ALL,
@@ -161,45 +155,16 @@ static int filesystem_path(const char *source,char *path) {
     }
     path[used]=0;return 1;
 }
-static uint8_t rtc_read(uint8_t reg) {out8(0x70,reg);return in8(0x71);}
+static int64_t update_clock(browser *b){
+    uint64_t uptime=platform_uptime_ms();int64_t epoch=platform_epoch_ms();
+    if(!b->clock_started){b->clock_ms=epoch>=0?epoch:(int64_t)uptime;b->last_uptime_ms=uptime;b->clock_started=1;return b->clock_ms;}
+    if(uptime>=b->last_uptime_ms)b->clock_ms+=(int64_t)(uptime-b->last_uptime_ms);
+    b->last_uptime_ms=uptime;if(epoch>=0&&epoch>b->clock_ms)b->clock_ms=epoch;return b->clock_ms;
+}
 static int host_sync(js_vm *vm,int id,const js_value *args,uint32_t argc){
     if(id>=THEN_BASE&&id<APPEND_BASE)return 1;
     if(id==APPEND||id==INSERT||id==APPEND_BASE||id==INSERT_BASE||id==APPEND_MANY){for(uint32_t i=0;i<argc;i++)if(args[i].type==JS_OBJECT){js_value tag=js_get(vm,args[i].number,"tagName");if(tag.type==JS_STRING&&tag.length==6&&tag.text[0]=='s'&&tag.text[1]=='c'&&tag.text[2]=='r'&&tag.text[3]=='i'&&tag.text[4]=='p'&&tag.text[5]=='t')return 1;}}
     return 0;
-}
-static int clock_snapshot(uint8_t *values) {
-    const uint8_t registers[]={4,2,7,8,6};
-    for(uint32_t attempt=0;attempt<8;attempt++) {
-        uint32_t budget=100000;while((rtc_read(10)&128)&&--budget){}
-        if(!budget)return 0;uint8_t seconds=rtc_read(0),mode=rtc_read(11);
-        for(uint32_t i=0;i<5;i++)values[i]=rtc_read(registers[i]);
-        if((rtc_read(10)&128)||seconds!=rtc_read(0))continue;
-        uint8_t pm=values[0]&128;values[0]&=127;
-        if(!(mode&4))for(uint32_t i=0;i<5;i++)values[i]=(uint8_t)((values[i]>>4)*10+(values[i]&15));
-        if(!(mode&2))values[0]=(uint8_t)(values[0]%12+(pm?12:0));
-        values[3]--;values[4]=(uint8_t)((values[4]+6)%7);return 1;
-    }
-    return 0;
-}
-static int64_t clock_epoch(void){
-    uint8_t values[5];
-    for(uint32_t attempt=0;attempt<8;attempt++){
-        uint8_t second=rtc_read(0),year=rtc_read(9),century=rtc_read(0x32),mode=rtc_read(11);
-        if(!clock_snapshot(values)||(rtc_read(10)&128)||second!=rtc_read(0)||year!=rtc_read(9))continue;
-        if(!(mode&4)){second=(uint8_t)((second>>4)*10+(second&15));year=(uint8_t)((year>>4)*10+(year&15));century=(uint8_t)((century>>4)*10+(century&15));}
-        uint32_t full_year=(century>=19&&century<=99?century:20)*100u+year;
-        if(full_year<1970||values[3]>=12||!values[2]||values[2]>31||second>59)return -1;
-        uint32_t days=0;for(uint32_t y=1970;y<full_year;y++)days+=365+(y%4==0&&(y%100!=0||y%400==0));
-        static const uint8_t months[]={31,28,31,30,31,30,31,31,30,31,30,31};
-        for(uint32_t m=0;m<values[3];m++)days+=months[m]+(m==1&&full_year%4==0&&(full_year%100!=0||full_year%400==0));
-        days+=values[2]-1;
-        return ((int64_t)days*86400+values[0]*3600u+values[1]*60u+second)*1000;
-    }
-    return -1;
-}
-static void clock_tick(browser *b,uint16_t counter){
-    uint32_t scaled=browser_pit_delta(b->clock_counter,counter)*1000u+b->clock_remainder;
-    b->clock_counter=counter;b->clock_ms+=scaled/1193182u;b->clock_remainder=scaled%1193182u;
 }
 static uint32_t count(const char *s) { uint32_t n=0; while(s[n]) ++n; return n; }
 static int equal(const char *a,const char *b) { while(*a&&*a==*b) {a++;b++;} return *a==*b; }
@@ -525,9 +490,7 @@ static int eval_file(js_vm *vm,const char *source,uint32_t size,const char *path
     const char *previous=vm->source_name;vm->source_name=path;int ok=js_eval(vm,source,size);vm->source_name=previous;return ok;
 }
 int64_t envy_js_now_ms(void){
-    browser *b=&page;int64_t epoch=clock_epoch();if(!b->clock_ms)return epoch;
-    out8(0x43,0);uint16_t counter=in8(0x40);counter|=(uint16_t)in8(0x40)<<8;clock_tick(b,counter);
-    if(epoch>b->clock_ms){b->clock_ms=epoch;b->clock_remainder=0;}return b->clock_ms;
+    return update_clock(&page);
 }
 static int focus_element(browser *b,uint32_t owner){
     if(!connected(b,owner))return 0;if(b->focused==owner)return 1;input_event input={.type=INPUT_KEY};
@@ -610,10 +573,7 @@ static int api(js_vm *vm,int id,const js_value *args,uint32_t argc,js_value *res
         *result=value;return !vm->error;
     }
     if(id==DATE_NOW){
-        int64_t epoch=clock_epoch();if(epoch<0){vm->error="Cannot read PC real-time clock";return 0;}
-        out8(0x43,0);uint16_t counter=in8(0x40);counter|=(uint16_t)in8(0x40)<<8;clock_tick(b,counter);
-        if(epoch>b->clock_ms){b->clock_ms=epoch;b->clock_remainder=0;}
-        *result=(js_value){JS_NUMBER,b->clock_ms,0,0};return 1;
+        *result=(js_value){JS_NUMBER,update_clock(b),0,0};return 1;
     }
     if(id==FOCUS){if(!connected(b,owner)){vm->error="Cannot focus a detached element";return 0;}return focus_element(b,owner);}
 #ifdef BOOT_IMAGE_TESTS
@@ -679,7 +639,8 @@ static int api(js_vm *vm,int id,const js_value *args,uint32_t argc,js_value *res
     const char *date_methods[]={"getHours","getMinutes","getDate","getMonth","getDay"};
     if(id==DATE) {
         if(argc){vm->error="Date arguments are not supported yet";return 0;}
-        uint8_t values[5];if(!clock_snapshot(values)){vm->error="Cannot read PC real-time clock";return 0;}
+        platform_datetime date;if(!platform_get_datetime(&date)){vm->error="Cannot read system clock";return 0;}
+        int32_t values[5]={date.hour,date.minute,date.day,(int32_t)date.month-1,date.weekday};
         *result=js_object(vm);
         for(uint32_t i=0;i<5;i++) {
             js_value method=js_native_bound(DATE_BASE+(int)i,(uint32_t)result->number);
@@ -861,9 +822,7 @@ static void initialize(fs *fs,void (*write)(const char *)) {
     js_set(&b->vm,0,"setInterval",js_native(SET_INTERVAL));js_set(&b->vm,0,"setTimeout",js_native(SET_TIMEOUT));
     js_set(&b->vm,0,"clearInterval",js_native(CLEAR_TIMER));js_set(&b->vm,0,"clearTimeout",js_native(CLEAR_TIMER));
     for(uint32_t i=0;i<32;i++)b->timers[i].active=0;
-    b->seconds=b->pit_cycles=0;b->last_second=rtc_read(0);
-    out8(0x43,0);b->last_pit=in8(0x40);b->last_pit|=(uint16_t)in8(0x40)<<8;
-    b->clock_counter=b->last_pit;b->clock_remainder=0;b->clock_ms=clock_epoch();
+    b->clock_started=0;(void)update_clock(b);b->last_timer_ms=platform_uptime_ms();
     js_set(&b->vm,document.number,"body",body); js_set(&b->vm,document.number,"head",head);
     js_set(&b->vm,document.number,"activeElement",body);
     js_set(&b->vm,document.number,"createElement",js_native(CREATE));
@@ -929,14 +888,8 @@ static void run_timers(browser *b){
     flush_dom(b);html_view_batch_end();console_sync();
 }
 void browser_poll(void) {
-    browser *b=&page;out8(0x43,0);uint16_t counter=in8(0x40);counter|=(uint16_t)in8(0x40)<<8;
-    clock_tick(b,counter);
-    b->pit_cycles+=browser_pit_delta(b->last_pit,counter);b->last_pit=counter;
-    if(b->pit_cycles<11932)return;b->pit_cycles=0;
-    uint8_t second=rtc_read(0);
-    uint8_t old=b->last_second;b->last_second=second;
-    if(!(rtc_read(11)&4)){old=(uint8_t)((old>>4)*10+(old&15));second=(uint8_t)((second>>4)*10+(second&15));}
-    b->seconds+=(second+60u-old)%60u;
+    browser *b=&page;update_clock(b);uint64_t uptime=platform_uptime_ms();
+    if(uptime-b->last_timer_ms<10)return;b->last_timer_ms=uptime;
     run_timers(b);
 }
 static const char *input_key_name(const input_event *input,char text[2]){
@@ -960,6 +913,14 @@ static void input_edit(browser *b,const input_event *input){
     else return;
     js_value updated=js_string(vm,text,len);if(vm->error){vm->error=0;return;}
     if(js_set(vm,b->focused,"value",updated)){dispatch_event(b,"input",input);}
+}
+static void activate_at_pointer(browser *b){
+    input_event click={.type=INPUT_POINTER,.buttons=1,.x=pointer_screen_x,.y=pointer_screen_y};
+    if(html_view_target_node(click.x,click.y))dispatch_event(b,"click",&click);
+    char handler[256];if(html_view_hit_test(click.x,click.y,handler,sizeof(handler))){
+        if(!js_eval(&b->vm,handler,count(handler)))diagnostic(b,"(keyboard click)",b->vm.error,b->vm.error_line);
+    }
+    html_view_repaint();
 }
 static int dispatch_event(browser *b,const char *type,const input_event *input){
     uint32_t interested=0;for(uint32_t i=0;i<b->listener_capacity;i++)if(b->listeners[i].active&&equal(b->listeners[i].type.text,type))interested++;
@@ -1008,6 +969,7 @@ void browser_input(const input_event *event) {
                 else if(event->key==0x151)dy=step;else if(event->key==0x149)dy=-step;
                 else if(event->key==0x147)dy=-2147483647;else if(event->key==0x14f)dy=2147483647;
                 if(dx||dy)html_view_scroll(pointer_screen_x,pointer_screen_y,dx,dy);
+                else if(!page.focused&&(event->key==0x1c||event->character==' '))activate_at_pointer(&page);
             }}
     } else if(event->type==INPUT_POINTER) {
         pointer_screen_x=event->x;pointer_screen_y=event->y;
